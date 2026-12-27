@@ -18,8 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::read::DeflateDecoder;
 
 use crate::crc::Crc32;
-use crate::entry::CompressionMethod;
+use crate::entry::{CompressionMethod, ZipEntry};
 use crate::error::{ExtractorError, Result};
+use crate::journal::JournalWriter;
+use crate::sparse;
 use crate::validate::ValidatedEntry;
 
 const STREAM_BUFFER_SIZE: usize = 64 * 1024;
@@ -270,6 +272,234 @@ pub(crate) fn verify_existing_file_crc_and_size(
     }
 
     Ok(total == expected_size && hasher.finalize() == expected_crc32)
+}
+
+/// Checkpoint state for resuming a partially extracted, hole-punched Stored entry.
+#[derive(Debug, Clone)]
+pub(crate) struct ChunkResumeState {
+    pub temp_file_name: String,
+    pub bytes_written: u64,
+    pub crc_state: u32,
+    pub punched_up_to: u64,
+}
+
+/// Stream a Stored entry directly from the ZIP and verify its exact size and CRC32
+/// BEFORE any hole punching begins.
+pub(crate) fn verify_stored_entry_crc_in_zip<R: Read + Seek>(
+    reader: &mut R,
+    entry: &ZipEntry,
+) -> Result<()> {
+    if entry.method != CompressionMethod::Stored || entry.is_dir {
+        return Ok(());
+    }
+    if entry.compressed_size != entry.uncompressed_size {
+        return Err(ExtractorError::SizeMismatch {
+            name: entry.name.clone(),
+            expected: entry.uncompressed_size,
+            actual: entry.compressed_size,
+        });
+    }
+
+    reader.seek(SeekFrom::Start(entry.data_offset))?;
+    let mut limited = reader.by_ref().take(entry.compressed_size);
+    let mut buffer = vec![0u8; STREAM_BUFFER_SIZE];
+    let mut hasher = Crc32::new();
+    let mut total = 0u64;
+
+    loop {
+        let n = limited.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total = total.checked_add(n as u64).ok_or_else(|| {
+            ExtractorError::IntegerOverflow {
+                context: format!("pre-verifying Stored entry '{}'", entry.name),
+            }
+        })?;
+        hasher.update(&buffer[..n]);
+    }
+
+    if total != entry.uncompressed_size {
+        return Err(ExtractorError::SizeMismatch {
+            name: entry.name.clone(),
+            expected: entry.uncompressed_size,
+            actual: total,
+        });
+    }
+    let actual_crc = hasher.finalize();
+    if actual_crc != entry.crc32 {
+        return Err(ExtractorError::CrcMismatch {
+            name: entry.name.clone(),
+            expected: entry.crc32,
+            actual: actual_crc,
+        });
+    }
+    Ok(())
+}
+
+/// Extract a Stored entry in 4 MiB chunks with NTFS hole punching behind the read position.
+///
+/// Strict per-chunk order:
+/// 1. Write chunk to the partial output file and update CRC32 state.
+/// 2. `flush()` + `sync_all()` the partial output file.
+/// 3. Append `chunk_written` checkpoint to the journal (`flush()` + `sync_all()`).
+/// 4. ONLY THEN punch `[aligned_start, aligned_end)` in the ZIP using `FSCTL_SET_ZERO_DATA` + `sync_all()`.
+/// 5. Append `chunk_punched` to the journal (`flush()` + `sync_all()`).
+///
+/// IMPORTANT: Unlike regular extraction, the partial file is NEVER auto-deleted on error,
+/// because earlier bytes may have already been punched out of the ZIP.
+pub(crate) fn extract_stored_chunked_with_punching(
+    archive_file: &mut File,
+    item: &ValidatedEntry<'_>,
+    journal_writer: &mut JournalWriter,
+    resume: Option<&ChunkResumeState>,
+) -> Result<u64> {
+    let entry = item.entry;
+    let target = &item.target_path;
+
+    if entry.method != CompressionMethod::Stored {
+        return Err(ExtractorError::UnsupportedMethod {
+            name: entry.name.clone(),
+            method: entry.method.as_raw(),
+        });
+    }
+
+    let parent = target.parent().ok_or_else(|| ExtractorError::UnsafePath {
+        name: entry.name.clone(),
+        reason: "target path has no parent directory".to_string(),
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let (mut temp_file, temp_name, mut bytes_written, mut hasher, mut punched_up_to) =
+        if let Some(cp) = resume {
+            let temp_path = parent.join(&cp.temp_file_name);
+            let mut f = OpenOptions::new().read(true).write(true).open(&temp_path)?;
+            let current_len = f.metadata()?.len();
+            if current_len < cp.bytes_written {
+                return Err(ExtractorError::ResumeMismatch(format!(
+                    "Partial file '{}' is shorter ({current_len}) than journal checkpoint ({})",
+                    temp_path.display(),
+                    cp.bytes_written
+                )));
+            }
+            if current_len > cp.bytes_written {
+                // Crashed after writing output bytes, before logging `chunk_written`.
+                // Truncate back to the checkpoint so bytes and CRC state match exactly;
+                // those extra bytes were never punched from the ZIP.
+                f.set_len(cp.bytes_written)?;
+                f.sync_all()?;
+            }
+            f.seek(SeekFrom::Start(cp.bytes_written))?;
+
+            // If a previous run crashed between `chunk_written` and `chunk_punched`,
+            // re-punch any safe aligned range now (`FSCTL_SET_ZERO_DATA` is idempotent).
+            let safe_punch_start = sparse::align_up_sparse(entry.data_offset.max(cp.punched_up_to));
+            let safe_punch_end = sparse::align_down_sparse(
+                entry.data_offset.saturating_add(cp.bytes_written),
+            );
+            let mut punched = cp.punched_up_to;
+            if safe_punch_end > safe_punch_start {
+                sparse::punch_hole(archive_file, safe_punch_start, safe_punch_end)?;
+                archive_file.sync_all()?;
+                punched = safe_punch_end;
+                journal_writer.record_chunk_punched(entry.index, punched)?;
+            }
+
+            (
+                f,
+                cp.temp_file_name.clone(),
+                cp.bytes_written,
+                Crc32::from_state(cp.crc_state),
+                punched,
+            )
+        } else {
+            if target.symlink_metadata().is_ok() {
+                return Err(ExtractorError::TargetAlreadyExists {
+                    path: target.clone(),
+                });
+            }
+            let (f, temp_path) = create_unique_temp_file(parent)?;
+            let temp_name = temp_path
+                .file_name()
+                .ok_or_else(|| {
+                    ExtractorError::InvalidArchive("temp file has no name".to_string())
+                })?
+                .to_string_lossy()
+                .into_owned();
+            (f, temp_name, 0u64, Crc32::new(), entry.data_offset)
+        };
+
+    // Mark the ZIP sparse before punching (safe/idempotent on NTFS).
+    sparse::set_sparse(archive_file)?;
+
+    let mut buffer = vec![0u8; STREAM_BUFFER_SIZE];
+    while bytes_written < entry.uncompressed_size {
+        let remaining = entry.uncompressed_size - bytes_written;
+        let chunk_len = remaining.min(sparse::PUNCH_CHUNK_SIZE);
+        let chunk_start = entry
+            .data_offset
+            .checked_add(bytes_written)
+            .ok_or_else(|| ExtractorError::IntegerOverflow {
+                context: format!("chunk offset for '{}'", entry.name),
+            })?;
+
+        archive_file.seek(SeekFrom::Start(chunk_start))?;
+        let mut chunk_remaining = chunk_len;
+        while chunk_remaining > 0 {
+            let to_read = (chunk_remaining as usize).min(buffer.len());
+            let n = archive_file.read(&mut buffer[..to_read])?;
+            if n == 0 {
+                return Err(ExtractorError::InvalidArchive(format!(
+                    "Unexpected EOF while reading chunk of '{}'",
+                    entry.name
+                )));
+            }
+            let slice = &buffer[..n];
+            hasher.update(slice);
+            temp_file.write_all(slice)?;
+            chunk_remaining -= n as u64;
+            bytes_written += n as u64;
+        }
+
+        // Step 2: Flush and sync output chunk BEFORE checkpointing or punching.
+        temp_file.flush()?;
+        temp_file.sync_all()?;
+
+        // Step 3: Record checkpoint in journal BEFORE punching.
+        journal_writer.record_chunk_written(
+            entry.index,
+            &temp_name,
+            bytes_written,
+            hasher.state(),
+            punched_up_to,
+        )?;
+
+        // Step 4: ONLY NOW punch aligned range strictly behind `data_offset + bytes_written`.
+        let safe_punch_start = sparse::align_up_sparse(entry.data_offset.max(punched_up_to));
+        let safe_punch_end = sparse::align_down_sparse(entry.data_offset + bytes_written);
+        if safe_punch_end > safe_punch_start {
+            sparse::punch_hole(archive_file, safe_punch_start, safe_punch_end)?;
+            archive_file.sync_all()?;
+            punched_up_to = safe_punch_end;
+
+            // Step 5: Record punch progress.
+            journal_writer.record_chunk_punched(entry.index, punched_up_to)?;
+        }
+    }
+
+    let actual_crc = hasher.finalize();
+    if actual_crc != entry.crc32 {
+        return Err(ExtractorError::CrcMismatch {
+            name: entry.name.clone(),
+            expected: entry.crc32,
+            actual: actual_crc,
+        });
+    }
+
+    drop(temp_file);
+    let temp_path = parent.join(&temp_name);
+    commit_without_overwrite(&temp_path, target, true)?;
+    Ok(bytes_written)
 }
 
 /// Create a brand-new temp file in `dir` using `create_new(true)` so nothing is clobbered.

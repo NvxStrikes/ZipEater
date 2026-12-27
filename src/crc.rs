@@ -58,6 +58,16 @@ impl Crc32 {
     pub fn finalize(self) -> u32 {
         !self.state
     }
+
+    /// Return the raw internal state so a streaming calculation can be checkpointed.
+    pub fn state(&self) -> u32 {
+        self.state
+    }
+
+    /// Restore a streaming calculation from a checkpointed raw internal state.
+    pub fn from_state(state: u32) -> Self {
+        Self { state }
+    }
 }
 
 impl Default for Crc32 {

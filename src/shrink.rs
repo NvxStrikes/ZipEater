@@ -19,10 +19,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::entry::{ArchiveInfo, ZipEntry};
+use crate::entry::{ArchiveInfo, CompressionMethod, ZipEntry};
 use crate::error::{ExtractorError, Result};
 use crate::extract;
 use crate::journal::{self, JournalWriter};
+use crate::sparse;
 use crate::validate::{self, ValidatedEntry};
 
 const MIN_SAFETY_MARGIN_BYTES: u64 = 64 * 1024;
@@ -95,6 +96,32 @@ pub fn calculate_shrink_space(
     output_cluster_size: u64,
     journal_cluster_size: u64,
 ) -> Result<SpacePlan> {
+    calculate_shrink_space_with_punching(
+        original_zip_len,
+        entries_desc,
+        journal_raw_bytes,
+        same_volume,
+        output_cluster_size,
+        journal_cluster_size,
+        false,
+    )
+}
+
+/// Simulate free-space requirements with optional NTFS hole punching for Stored entries.
+///
+/// When `punch_stored` is true and both paths are on the same NTFS volume, Stored
+/// entries only need at most one chunk (`PUNCH_CHUNK_SIZE`) plus one unaligned
+/// sparse boundary (`SPARSE_UNIT_SIZE`) extra in flight while prior chunks are
+/// punched behind the read position. Deflate entries still require their full size.
+pub fn calculate_shrink_space_with_punching(
+    original_zip_len: u64,
+    entries_desc: &[&ZipEntry],
+    journal_raw_bytes: u64,
+    same_volume: bool,
+    output_cluster_size: u64,
+    journal_cluster_size: u64,
+    punch_stored: bool,
+) -> Result<SpacePlan> {
     let out_cluster = output_cluster_size.max(1);
     let jrn_cluster = journal_cluster_size.max(1);
 
@@ -110,14 +137,28 @@ pub fn calculate_shrink_space(
                 round_up_to_cluster(entry.uncompressed_size, out_cluster)
             };
             let freed_from_zip = original_zip_len.saturating_sub(current_zip_len);
+
+            let step_extra = if punch_stored && !entry.is_dir && entry.method == CompressionMethod::Stored {
+                // Chunked Stored entry punches behind the read head on the same volume,
+                // leaving at most one 4 MiB chunk + one 64 KiB alignment tail in flight.
+                let in_flight = entry
+                    .uncompressed_size
+                    .min(sparse::PUNCH_CHUNK_SIZE)
+                    .saturating_add(sparse::SPARSE_UNIT_SIZE);
+                round_up_to_cluster(in_flight, out_cluster)
+            } else {
+                file_on_disk
+            };
+
             let step_total = extracted_on_disk
-                .checked_add(file_on_disk)
+                .checked_add(step_extra)
                 .ok_or_else(|| ExtractorError::IntegerOverflow {
                     context: "space simulation step total".to_string(),
                 })?;
             let step_needed = step_total.saturating_sub(freed_from_zip);
             peak_bytes = peak_bytes.max(step_needed);
 
+            // After completion: Deflate freed only its compressed size; Stored freed its full size.
             extracted_on_disk = extracted_on_disk
                 .checked_add(file_on_disk)
                 .ok_or_else(|| ExtractorError::IntegerOverflow {
@@ -199,7 +240,14 @@ pub fn open_exclusive(zip_path: &Path) -> io::Result<File> {
 ///
 /// Caller must have already confirmed the user typed exact `YES`.
 pub fn shrink_zip(zip_path: &Path, output_dir: &Path) -> Result<ShrinkSummary> {
-    shrink_zip_with_free_space_override(zip_path, output_dir, None)
+    shrink_zip_internal(zip_path, output_dir, None, false)
+}
+
+/// Public entry point for `--shrink --huge` mode (NTFS hole punching for Stored entries).
+///
+/// Caller must have already confirmed the user typed exact `YES`.
+pub fn shrink_zip_huge(zip_path: &Path, output_dir: &Path) -> Result<ShrinkSummary> {
+    shrink_zip_internal(zip_path, output_dir, None, true)
 }
 
 /// Check if `<zip>.zipeater.journal` already exists BEFORE trying to parse the ZIP.
@@ -264,8 +312,31 @@ pub fn shrink_zip_with_free_space_override(
     output_dir: &Path,
     free_space_override: Option<(bool, u64, u64, u64, u64)>,
 ) -> Result<ShrinkSummary> {
+    shrink_zip_internal(zip_path, output_dir, free_space_override, false)
+}
+
+/// Internal entry point for `--shrink --huge` with injectable free space for tests.
+pub fn shrink_zip_huge_with_free_space_override(
+    zip_path: &Path,
+    output_dir: &Path,
+    free_space_override: Option<(bool, u64, u64, u64, u64)>,
+) -> Result<ShrinkSummary> {
+    shrink_zip_internal(zip_path, output_dir, free_space_override, true)
+}
+
+fn shrink_zip_internal(
+    zip_path: &Path,
+    output_dir: &Path,
+    free_space_override: Option<(bool, u64, u64, u64, u64)>,
+    punch_stored: bool,
+) -> Result<ShrinkSummary> {
     // 0. Check for an existing journal BEFORE trying to parse the ZIP.
     check_existing_journal_before_parse(zip_path)?;
+
+    // 0b. In `--huge` mode, refuse early on non-NTFS or non-sparse volumes.
+    if punch_stored {
+        sparse::ensure_ntfs_sparse_supported(zip_path)?;
+    }
 
     // 1. Open source ZIP with exclusive access.
     let mut archive_file = open_exclusive(zip_path)?;
@@ -311,18 +382,29 @@ pub fn shrink_zip_with_free_space_override(
             )
         };
 
-    let plan = calculate_shrink_space(
+    let plan = calculate_shrink_space_with_punching(
         archive_info.file_len,
         &entries_desc,
         journal_raw_bytes,
         same_volume,
         out_cluster,
         jrn_cluster,
+        punch_stored,
     )?;
 
+    let has_deflate = entries_desc
+        .iter()
+        .any(|e| !e.is_dir && e.method == CompressionMethod::Deflate);
+
     if out_avail < plan.required_output_bytes {
+        let mut loc = canonical_output.display().to_string();
+        if punch_stored && has_deflate {
+            loc.push_str(
+                " (note: Deflate entries cannot be hole-punched and require full extracted space)",
+            );
+        }
         return Err(ExtractorError::InsufficientSpace {
-            location: canonical_output.display().to_string(),
+            location: loc,
             required: plan.required_output_bytes,
             available: out_avail,
         });
@@ -335,6 +417,15 @@ pub fn shrink_zip_with_free_space_override(
         });
     }
 
+    // 5b. Before ANY hole punching, verify every Stored entry's CRC32 directly from the ZIP.
+    if punch_stored {
+        for item in &ordered {
+            if !item.entry.is_dir && item.entry.method == CompressionMethod::Stored {
+                extract::verify_stored_entry_crc_in_zip(&mut archive_file, item.entry)?;
+            }
+        }
+    }
+
     // 6. Create and sync the journal next to the ZIP BEFORE touching the ZIP file.
     let mut journal_writer =
         JournalWriter::create(&canonical_zip, &canonical_output, &archive_info)?;
@@ -345,6 +436,7 @@ pub fn shrink_zip_with_free_space_override(
         &archive_info,
         &ordered,
         &mut journal_writer,
+        punch_stored,
     )
 }
 
@@ -353,6 +445,7 @@ fn run_shrink_loop(
     archive_info: &ArchiveInfo,
     ordered: &[&ValidatedEntry<'_>],
     journal_writer: &mut JournalWriter,
+    punch_stored: bool,
 ) -> Result<ShrinkSummary> {
     let mut files_extracted = 0usize;
     let mut dirs_created = 0usize;
@@ -391,7 +484,17 @@ fn run_shrink_loop(
             }
             0
         } else {
-            let n = match extract::extract_single_file_with_options(archive_file, item, true) {
+            let res = if punch_stored && entry.method == CompressionMethod::Stored {
+                extract::extract_stored_chunked_with_punching(
+                    archive_file,
+                    item,
+                    journal_writer,
+                    None,
+                )
+            } else {
+                extract::extract_single_file_with_options(archive_file, item, true)
+            };
+            let n = match res {
                 Ok(n) => n,
                 Err(err) => {
                     return Err(wrap_err(

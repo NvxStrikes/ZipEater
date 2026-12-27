@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use crate::entry::{ArchiveInfo, ZipEntry};
 use crate::error::{ExtractorError, Result};
-use crate::extract;
+use crate::extract::{self, ChunkResumeState};
 use crate::journal::{self, JournalRecord, JournalWriter, JOURNAL_VERSION};
 use crate::reader;
 use crate::shrink::{self, ShrinkSummary};
@@ -47,6 +47,7 @@ struct ResumeState {
     valid_prefix_len: u64,
     num_extracted: usize,
     num_truncated: usize,
+    active_chunk: Option<(usize, ChunkResumeState)>,
 }
 
 /// Inspect a journal without modifying anything so the CLI can display the
@@ -122,8 +123,13 @@ pub fn resume_zip_with_free_space_override(
         }
     }
 
-    // Clean up only ZipEater's own leftover `.tmp` files in target parent directories.
-    cleanup_zipeater_temp_files(&ordered)?;
+    // Clean up only ZipEater's own leftover `.tmp` files in target parent directories,
+    // NEVER deleting the active partial file referenced by a chunk checkpoint.
+    let protected_temp = state
+        .active_chunk
+        .as_ref()
+        .map(|(_, cp)| cp.temp_file_name.as_str());
+    cleanup_zipeater_temp_files(&ordered, protected_temp)?;
 
     // Decide which entries actually still need disk space for extraction.
     let mut entries_needing_extraction: Vec<&ZipEntry> = Vec::new();
@@ -256,6 +262,8 @@ fn parse_and_check_state(
     let mut entries: Vec<ZipEntry> = Vec::new();
     let mut extracted_recs: Vec<(usize, u64)> = Vec::new();
     let mut truncated_recs: Vec<(usize, u64)> = Vec::new();
+    let mut chunk_written_recs: Vec<(usize, ChunkResumeState)> = Vec::new();
+    let mut chunk_punched_recs: Vec<(usize, u64)> = Vec::new();
     let mut seen_progress = false;
 
     for rec in records.into_iter().skip(1) {
@@ -284,6 +292,31 @@ fn parse_and_check_state(
             JournalRecord::Truncated { index, new_zip_len } => {
                 seen_progress = true;
                 truncated_recs.push((index, new_zip_len));
+            }
+            JournalRecord::ChunkWritten {
+                index,
+                temp_file_name,
+                bytes_written,
+                crc_state,
+                punched_up_to,
+            } => {
+                seen_progress = true;
+                chunk_written_recs.push((
+                    index,
+                    ChunkResumeState {
+                        temp_file_name,
+                        bytes_written,
+                        crc_state,
+                        punched_up_to,
+                    },
+                ));
+            }
+            JournalRecord::ChunkPunched {
+                index,
+                punched_up_to,
+            } => {
+                seen_progress = true;
+                chunk_punched_recs.push((index, punched_up_to));
             }
         }
     }
@@ -355,6 +388,32 @@ fn parse_and_check_state(
         entries,
     };
 
+    // Determine if the next un-extracted entry has an active chunk checkpoint.
+    let active_chunk = {
+        let mut active_cp: Option<(usize, ChunkResumeState)> = None;
+        if let Some(next_entry) = archive_info
+            .entries
+            .iter()
+            .filter(|e| !extracted_recs.iter().any(|&(idx, _)| idx == e.index))
+            .max_by_key(|e| e.header_offset)
+        {
+            let target_idx = next_entry.index;
+            for (idx, cp) in chunk_written_recs {
+                if idx == target_idx {
+                    active_cp = Some((idx, cp));
+                }
+            }
+            if let Some((idx, ref mut cp)) = active_cp {
+                for (p_idx, punched) in chunk_punched_recs {
+                    if p_idx == idx && punched > cp.punched_up_to {
+                        cp.punched_up_to = punched;
+                    }
+                }
+            }
+        }
+        active_cp
+    };
+
     Ok(ResumeState {
         zip_path: zip_path.to_path_buf(),
         output_dir: PathBuf::from(output_dir_str),
@@ -363,6 +422,7 @@ fn parse_and_check_state(
         valid_prefix_len,
         num_extracted: extracted_recs.len(),
         num_truncated: truncated_recs.len(),
+        active_chunk,
     })
 }
 
@@ -390,7 +450,10 @@ fn check_incomplete_journal(
     )))
 }
 
-fn cleanup_zipeater_temp_files(ordered: &[&ValidatedEntry<'_>]) -> Result<()> {
+fn cleanup_zipeater_temp_files(
+    ordered: &[&ValidatedEntry<'_>],
+    protected_temp: Option<&str>,
+) -> Result<()> {
     let mut dirs: HashSet<PathBuf> = HashSet::new();
     for item in ordered {
         if let Some(parent) = item.target_path.parent() {
@@ -404,6 +467,9 @@ fn cleanup_zipeater_temp_files(ordered: &[&ValidatedEntry<'_>]) -> Result<()> {
         for entry in read_dir.flatten() {
             let name = entry.file_name();
             if let Some(name_str) = name.to_str() {
+                if protected_temp == Some(name_str) {
+                    continue;
+                }
                 if extract::is_zipeater_temp_file(name_str) {
                     let _ = fs::remove_file(entry.path());
                 }
@@ -528,9 +594,48 @@ fn run_resume_loop(
             }
             entry.uncompressed_size
         } else {
-            let n = extract::extract_single_file_with_options(archive_file, item, true).map_err(
-                |err| wrap_err(err, any_truncated, current_zip_len, journal_writer.path()),
-            )?;
+            let active_cp = state
+                .active_chunk
+                .as_ref()
+                .filter(|(idx, _)| *idx == entry.index)
+                .map(|(_, cp)| cp);
+
+            let res = if let Some(cp) = active_cp {
+                let partial_exists = item
+                    .target_path
+                    .parent()
+                    .map(|p| p.join(&cp.temp_file_name).exists())
+                    .unwrap_or(false);
+                if partial_exists {
+                    extract::extract_stored_chunked_with_punching(
+                        archive_file,
+                        item,
+                        journal_writer,
+                        Some(cp),
+                    )
+                } else {
+                    // Partial file is gone — before giving up, check whether the final file
+                    // already exists with matching size + CRC32 (crash after rename, before log).
+                    Err(ExtractorError::ResumeMismatch(format!(
+                        "Partial file '{}' for chunked entry '{}' is missing and final file does not exist",
+                        cp.temp_file_name, entry.name
+                    )))
+                }
+            } else {
+                extract::extract_single_file_with_options(archive_file, item, true)
+            };
+
+            let n = match res {
+                Ok(n) => n,
+                Err(err) => {
+                    return Err(wrap_err(
+                        err,
+                        any_truncated,
+                        current_zip_len,
+                        journal_writer.path(),
+                    ));
+                }
+            };
             files_extracted += 1;
             bytes_written = bytes_written.checked_add(n).ok_or_else(|| {
                 wrap_err(

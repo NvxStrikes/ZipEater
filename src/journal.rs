@@ -104,6 +104,17 @@ pub enum JournalRecord {
         index: usize,
         new_zip_len: u64,
     },
+    ChunkWritten {
+        index: usize,
+        temp_file_name: String,
+        bytes_written: u64,
+        crc_state: u32,
+        punched_up_to: u64,
+    },
+    ChunkPunched {
+        index: usize,
+        punched_up_to: u64,
+    },
 }
 
 /// Return the journal path placed next to `zip_path`: `<zip_path>.zipeater.journal`.
@@ -276,6 +287,32 @@ impl JournalWriter {
     /// Append a `truncated` progress record and flush + sync to disk.
     pub fn record_truncated(&mut self, index: usize, new_zip_len: u64) -> Result<()> {
         self.append_and_sync(&JournalRecord::Truncated { index, new_zip_len })
+    }
+
+    /// Append a `chunk_written` checkpoint for a huge Stored entry and flush + sync to disk.
+    pub fn record_chunk_written(
+        &mut self,
+        index: usize,
+        temp_file_name: &str,
+        bytes_written: u64,
+        crc_state: u32,
+        punched_up_to: u64,
+    ) -> Result<()> {
+        self.append_and_sync(&JournalRecord::ChunkWritten {
+            index,
+            temp_file_name: temp_file_name.to_string(),
+            bytes_written,
+            crc_state,
+            punched_up_to,
+        })
+    }
+
+    /// Append a `chunk_punched` progress record after `FSCTL_SET_ZERO_DATA` and sync.
+    pub fn record_chunk_punched(&mut self, index: usize, punched_up_to: u64) -> Result<()> {
+        self.append_and_sync(&JournalRecord::ChunkPunched {
+            index,
+            punched_up_to,
+        })
     }
 
     fn write_record_no_sync(&mut self, record: &JournalRecord) -> Result<()> {

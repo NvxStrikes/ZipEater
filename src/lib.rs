@@ -19,6 +19,7 @@ pub mod journal;
 pub mod reader;
 pub mod resume;
 pub mod shrink;
+pub mod sparse;
 pub mod validate;
 
 use std::fs::{self, File};
@@ -27,7 +28,7 @@ use std::path::Path;
 use error::Result;
 use extract::ExtractSummary;
 pub use resume::{inspect_resume, resume_zip, ResumePreview};
-pub use shrink::{shrink_zip, ShrinkSummary};
+pub use shrink::{shrink_zip, shrink_zip_huge, ShrinkSummary};
 
 /// Open `zip_path` read-only, inspect and validate every entry, then extract into `output_dir`.
 pub fn extract_zip(zip_path: &Path, output_dir: &Path) -> Result<ExtractSummary> {

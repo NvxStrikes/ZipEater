@@ -8,10 +8,11 @@ A small, strict Windows command-line ZIP and ZIP64 extractor written in Rust by 
 
 ZipEater is built with safety first: it reads and validates **every** entry in an archive before creating a single extracted file, streams each file to a temporary file, verifies its size and CRC32 checksum, and refuses to overwrite existing files.
 
-> **Honest status (v0.3):**
+> **Honest status (v0.4):**
 > - **Default mode** opens the source ZIP read-only and **never** modifies, truncates, or deletes it.
-> - **`--shrink` mode is still EXPERIMENTAL.** Keep a backup copy of any important archive before using it.
-> - **`--resume <journal>`** recovers an interrupted `--shrink` run. Real **Ctrl+C** recovery has been tested (16 of 20 files resumed cleanly with matching hashes); **real power loss has NOT been tested yet**.
+> - **`--shrink` and `--shrink --huge` are EXPERIMENTAL.** Keep a backup copy of any important archive before using them.
+> - **`--shrink --huge`** uses NTFS sparse hole punching (`FSCTL_SET_ZERO_DATA`) in 4 MiB chunks for **Stored** entries only. **Huge Deflate files are NOT supported** (Deflate keeps the v0.3 whole-file path and needs full extracted space).
+> - **What has been tested for real:** Ctrl+C recovery on a multi-file archive (16 of 20 files resumed, hashes matched) and Ctrl+C on a **1000 MiB (~1 GB) Stored file** (stopped after 58 of 250 chunks, resumed, hash matched). **Real power loss, very large files (multi-GB / >4 GiB), and exFAT/FAT32 on real drives have NOT been tested yet.**
 
 ---
 
@@ -32,13 +33,22 @@ ZipEater is built with safety first: it reads and validates **every** entry in a
 5. Processes entries from **highest `header_offset` to lowest**: extract → verify CRC32 & size → flush/sync → finalize with `MOVEFILE_WRITE_THROUGH` (never overwriting) → log `extracted` → truncate ZIP to `entry.header_offset` & sync → log `truncated`.
 6. On any error, stops immediately without truncating further. If any truncation already happened, prints the journal path and warns that the ZIP is partial and the journal must not be deleted.
 
+### Huge single files (`--shrink --huge`, EXPERIMENTAL)
+
+- **NTFS only:** checks `GetVolumeInformationW` for `NTFS` and `FILE_SUPPORTS_SPARSE_FILES`, and refuses early on non-NTFS volumes.
+- **Stored entries only:** pre-verifies each Stored entry's CRC32 from the ZIP **before** creating the journal or punching any holes.
+- Processes each Stored entry in **4 MiB chunks**: write chunk → flush & sync output → checkpoint `chunk_written` (with exact `crc_state` and `bytes_written`) → punch aligned 64 KiB-bounded hole behind the read position with `FSCTL_SET_ZERO_DATA` + sync → log `chunk_punched`.
+- **Deflate entries are NOT hole-punched** — they keep the v0.3 whole-file path and show a clear message if space is insufficient.
+
 ### Crash recovery (`--resume <journal>`)
 
 1. Resolves the ZIP path directly from the journal filename (stripping `.zipeater.journal`).
 2. Shows the ZIP path, output folder, and remaining count, then asks you to type exact `YES`.
-3. Never trusts the journal alone: checks that progress records form a gapless prefix of descending `header_offset` order, checks the real ZIP length, re-verifies every remaining Local File Header, and cleans up **only** ZipEater's own leftover `.tmp` files (`.zip_extract_<digits>_<digits>.tmp`).
+3. Never trusts the journal alone: checks that progress records form a gapless prefix of descending `header_offset` order, checks the real ZIP length, re-verifies every remaining Local File Header, and cleans up **only** ZipEater's own leftover `.tmp` files (never deleting the active partial file referenced by a chunk checkpoint).
 4. Handles a crash between every step:
    - Incomplete journal + untouched ZIP → tells you it is safe to start over.
+   - Partial huge file with extra uncheckpointed bytes → truncates back to checkpoint, restores exact `crc_state`, re-punches any safe aligned range, and continues.
+   - Partial huge file missing → checks for a matching final file (size + CRC32) before giving up.
    - File already on disk but not logged → accepts it **only** if both size and CRC32 match; otherwise stops without overwriting.
    - Half-written last journal line → cuts it off and syncs **before** appending new records.
 5. Redoes the free-space simulation for the remaining entries and finishes extracting/truncating.
@@ -62,7 +72,7 @@ During extraction, ZipEater also:
 - Reads strictly `compressed_size` bytes from `data_offset`
 - Aborts immediately if a file decompresses to more bytes than declared
 - Verifies CRC32 checksum before committing
-- Automatically deletes leftover `.tmp` files if any step fails
+- Automatically deletes leftover `.tmp` files if regular extraction fails (in `--huge` mode, partial files are preserved for `--resume`)
 
 ## Build and usage
 
@@ -81,7 +91,10 @@ cargo build --release
 # Experimental shrink mode (asks you to type exact YES before starting)
 .\target\release\zipeater.exe --shrink path\to\archive.zip path\to\output_folder
 
-# Resume an interrupted --shrink run (asks you to type exact YES before starting)
+# Experimental huge single-file mode (NTFS only, hole punching for Stored entries only)
+.\target\release\zipeater.exe --shrink --huge path\to\archive.zip path\to\output_folder
+
+# Resume an interrupted --shrink or --shrink --huge run
 .\target\release\zipeater.exe --resume path\to\archive.zip.zipeater.journal
 ```
 
@@ -90,17 +103,18 @@ Or run directly with Cargo:
 ```powershell
 cargo run -- path\to\archive.zip path\to\output_folder
 cargo run -- --shrink path\to\archive.zip path\to\output_folder
+cargo run -- --shrink --huge path\to\archive.zip path\to\output_folder
 cargo run -- --resume path\to\archive.zip.zipeater.journal
 ```
 
-## Current limits (v0.3)
+## Current limits (v0.4)
 
 - **Windows only**
 - **ZIP and ZIP64 only**, supporting only **Stored (0)** and **Deflate (8)**
 - **No encrypted ZIPs** (neither traditional ZipCrypto nor AES)
-- **`--shrink` is experimental** — keep a backup copy of important archives
-- **Real Ctrl+C recovery is tested; real power loss is NOT tested yet**
-- **Output folder uses Windows `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`** so finalizing never overwrites existing files on NTFS, exFAT, or FAT32 (exFAT/FAT32 are not tested on real drives yet)
+- **`--shrink` and `--shrink --huge` are experimental** — keep a backup copy of important archives
+- **`--shrink --huge` is NTFS only and supports hole punching for Stored entries only** (huge Deflate files are NOT supported because `flate2`/`miniz_oxide` do not support serializing decoder state to disk)
+- **Not yet tested:** real power loss, very large files (multi-GB / >4 GiB), and exFAT/FAT32 on real drives
 - **Single-file archives only** (multi-disk / split ZIPs are refused)
 - **UTF-8 entry filenames only**
 
@@ -108,8 +122,8 @@ cargo run -- --resume path\to\archive.zip.zipeater.journal
 
 - **v0.1 (done)** — Safe read-only extraction for ZIP/ZIP64 (Stored & Deflate), full pre-extraction validation, CRC32 & size verification, no-overwrite commit, tests including corrupted/malicious archives.
 - **v0.2 (done, experimental)** — Opt-in `--shrink` mode with exclusive lock, full-run space simulation, `MOVEFILE_WRITE_THROUGH`, and append-only `serde_json` backup journal of the zip index.
-- **v0.3 (current, experimental)** — Crash recovery with `--resume <journal>`, gapless prefix validation, local header verification, leftover `.tmp` cleanup, and half-written journal truncation.
-- **v0.4 (planned)** — Huge single files.
+- **v0.3 (done, experimental)** — Crash recovery with `--resume <journal>`, gapless prefix validation, local header verification, leftover `.tmp` cleanup, and half-written journal truncation.
+- **v0.4 (current, experimental)** — Huge single-file mode (`--shrink --huge`) with NTFS sparse hole punching in 4 MiB chunks for Stored entries, CRC32 pre-verification, and resumable chunk checkpoints.
 
 ## License
 

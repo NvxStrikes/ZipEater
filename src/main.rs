@@ -26,12 +26,15 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| "zipeater".to_string());
 
     let mut shrink_mode = false;
+    let mut huge_mode = false;
     let mut resume_journal: Option<PathBuf> = None;
     let mut positionals: Vec<PathBuf> = Vec::new();
 
     while let Some(arg) = args.next() {
         if arg == "--shrink" {
             shrink_mode = true;
+        } else if arg == "--huge" {
+            huge_mode = true;
         } else if arg == "--resume" {
             let Some(jpath) = args.next() else {
                 eprintln!("--resume requires a <journal> path.");
@@ -41,12 +44,17 @@ fn main() -> ExitCode {
             resume_journal = Some(PathBuf::from(jpath));
         } else if arg.to_string_lossy().starts_with('-') {
             eprintln!("Unknown flag: {}", arg.to_string_lossy());
-            eprintln!("Usage: {program} [--shrink] <input.zip> <output_dir>");
+            eprintln!("Usage: {program} [--shrink [--huge]] <input.zip> <output_dir>");
             eprintln!("       {program} --resume <journal>");
             return ExitCode::from(2);
         } else {
             positionals.push(PathBuf::from(arg));
         }
+    }
+
+    if huge_mode && !shrink_mode {
+        eprintln!("Error: --huge requires --shrink.");
+        return ExitCode::from(2);
     }
 
     if shrink_mode && resume_journal.is_some() {
@@ -135,7 +143,12 @@ fn main() -> ExitCode {
                 }
             }
 
-            match zipeater::shrink_zip(&zip_path, &output_dir) {
+            let shrink_result = if huge_mode {
+            zipeater::shrink_zip_huge(&zip_path, &output_dir)
+        } else {
+            zipeater::shrink_zip(&zip_path, &output_dir)
+        };
+        match shrink_result {
                 Ok(summary) => {
                     println!(
                         "Done! Extracted {} file(s), created {} folder(s), wrote {} byte(s).",
