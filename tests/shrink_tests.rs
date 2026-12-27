@@ -202,10 +202,90 @@ fn shrink_refuses_existing_journal_without_touching_zip() {
     fs::write(&jpath, b"old journal").unwrap();
 
     let err = shrink_zip(&zip_path, &out_dir).unwrap_err();
-    assert!(matches!(err, ExtractorError::JournalAlreadyExists { .. }));
+    assert!(matches!(err, ExtractorError::InvalidJournal(_)), "got {err:?}");
     assert_eq!(fs::read(&jpath).unwrap(), b"old journal");
     assert_eq!(fs::read(&zip_path).unwrap(), zip_bytes);
     assert!(!out_dir.join("a.txt").exists());
+}
+
+#[test]
+fn shrink_checks_unfinished_journal_before_parsing_zip_and_shows_resume_command() {
+    let dir = TestDir::new("unfinished_journal");
+    let zip_path = dir.path().join("partial.zip");
+    let out_dir = dir.path().join("out");
+    let jpath = journal::journal_path_for(&zip_path);
+
+    // Deliberately write a ZIP with NO Central Directory (as after a crash).
+    fs::write(&zip_path, b"no central dir here").unwrap();
+    let header = JournalRecord::Header {
+        version: 1,
+        zip_path: zip_path.to_string_lossy().into_owned(),
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        original_file_len: 100,
+        is_zip64: false,
+        central_dir_offset: 60,
+        central_dir_size: 20,
+        entry_count: 3,
+    };
+    let trunc = JournalRecord::Truncated {
+        index: 2,
+        new_zip_len: 50,
+    };
+    fs::write(
+        &jpath,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&header).unwrap(),
+            serde_json::to_string(&trunc).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let err = shrink_zip(&zip_path, &out_dir).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("UNFINISHED"), "got: {msg}");
+    assert!(
+        msg.contains(&format!("zipeater --resume \"{}\"", jpath.display())),
+        "expected exact --resume command in: {msg}"
+    );
+}
+
+#[test]
+fn shrink_checks_finished_journal_before_parsing_zip_and_reports_finished() {
+    let dir = TestDir::new("finished_journal");
+    let zip_path = dir.path().join("done.zip");
+    let out_dir = dir.path().join("out");
+    let jpath = journal::journal_path_for(&zip_path);
+
+    // Finished ZIP is 0 bytes (no Central Directory).
+    fs::write(&zip_path, b"").unwrap();
+    let header = JournalRecord::Header {
+        version: 1,
+        zip_path: zip_path.to_string_lossy().into_owned(),
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        original_file_len: 100,
+        is_zip64: false,
+        central_dir_offset: 60,
+        central_dir_size: 20,
+        entry_count: 1,
+    };
+    let trunc = JournalRecord::Truncated {
+        index: 0,
+        new_zip_len: 0,
+    };
+    fs::write(
+        &jpath,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&header).unwrap(),
+            serde_json::to_string(&trunc).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let err = shrink_zip(&zip_path, &out_dir).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("ALREADY FINISHED"), "got: {msg}");
 }
 
 #[cfg(windows)]
@@ -255,8 +335,9 @@ fn shrink_stops_midway_and_leaves_remaining_entries_recoverable_from_journal() {
         "expected keep-journal warning in: {msg}"
     );
     let jpath = journal::journal_path_for(&zip_path);
+    let canonical_jpath = fs::canonicalize(&jpath).unwrap();
     assert!(
-        msg.contains(&jpath.display().to_string()),
+        msg.contains(&canonical_jpath.display().to_string()),
         "expected journal path in warning: {msg}"
     );
     match &err {
@@ -265,7 +346,7 @@ fn shrink_stops_midway_and_leaves_remaining_entries_recoverable_from_journal() {
             cause,
             ..
         } => {
-            assert_eq!(journal_path, &jpath);
+            assert_eq!(journal_path, &canonical_jpath);
             assert!(matches!(**cause, ExtractorError::CrcMismatch { .. }));
         }
         other => panic!("expected ShrinkPartialFailure, got {other:?}"),

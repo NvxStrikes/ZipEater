@@ -10,7 +10,7 @@
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,9 @@ use crate::error::{ExtractorError, Result};
 
 /// Current journal format version.
 pub const JOURNAL_VERSION: u32 = 1;
+
+/// Filename suffix appended to a ZIP path to form its journal path.
+pub const JOURNAL_SUFFIX: &str = ".zipeater.journal";
 
 /// Serializable copy of a [`ZipEntry`] stored in the journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,8 +109,35 @@ pub enum JournalRecord {
 /// Return the journal path placed next to `zip_path`: `<zip_path>.zipeater.journal`.
 pub fn journal_path_for(zip_path: &Path) -> PathBuf {
     let mut name = OsString::from(zip_path.as_os_str());
-    name.push(".zipeater.journal");
+    name.push(JOURNAL_SUFFIX);
     PathBuf::from(name)
+}
+
+/// Resolve the ZIP path from the journal's own filename by stripping `.zipeater.journal`.
+pub fn zip_path_from_journal_path(journal_path: &Path) -> Result<PathBuf> {
+    let file_name = journal_path
+        .file_name()
+        .ok_or_else(|| ExtractorError::InvalidJournal("Journal path has no file name".to_string()))?;
+    let name_str = file_name.to_str().ok_or_else(|| {
+        ExtractorError::InvalidJournal("Journal file name is not valid UTF-8".to_string())
+    })?;
+    let zip_name = name_str.strip_suffix(JOURNAL_SUFFIX).ok_or_else(|| {
+        ExtractorError::InvalidJournal(format!(
+            "Journal filename '{name_str}' must end with '{JOURNAL_SUFFIX}'"
+        ))
+    })?;
+    if zip_name.is_empty() {
+        return Err(ExtractorError::InvalidJournal(
+            "Journal filename does not contain a ZIP filename before '.zipeater.journal'"
+                .to_string(),
+        ));
+    }
+
+    let parent = match journal_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Ok(parent.join(zip_name))
 }
 
 /// Build the initial `Header` + `Entry` records for `archive`.
@@ -192,6 +222,38 @@ impl JournalWriter {
         Ok(writer)
     }
 
+    /// Open an existing journal exclusively for appending during `--resume`.
+    ///
+    /// If the journal has a half-written trailing line past `valid_prefix_len`,
+    /// it is truncated and synced BEFORE any new records are appended.
+    pub fn open_for_append(path: &Path, valid_prefix_len: u64) -> Result<Self> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0);
+        }
+        let mut file = opts.open(path)?;
+
+        let current_len = file.metadata()?.len();
+        if valid_prefix_len > current_len {
+            return Err(ExtractorError::InvalidJournal(format!(
+                "valid_prefix_len ({valid_prefix_len}) exceeds journal length ({current_len})"
+            )));
+        }
+        if valid_prefix_len < current_len {
+            file.set_len(valid_prefix_len)?;
+            file.sync_all()?;
+        }
+        file.seek(SeekFrom::End(0))?;
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
     /// Path of the journal file on disk.
     pub fn path(&self) -> &Path {
         &self.path
@@ -232,26 +294,71 @@ impl JournalWriter {
     }
 }
 
-/// Read all valid records from a journal file.
+/// Result of reading a journal along with the exact byte length of its valid prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedJournal {
+    pub records: Vec<JournalRecord>,
+    /// Exact byte offset right after the last valid record (including newline if present).
+    pub valid_prefix_len: u64,
+    /// True if a half-written/corrupted final line was ignored at EOF.
+    pub had_trailing_partial: bool,
+}
+
+/// Read all valid records from a journal file and return the exact valid prefix byte offset.
 ///
 /// If the **last** non-empty line is truncated / invalid JSON (for example,
-/// because power was lost mid-write), it is safely ignored. Corruption on any
-/// earlier line returns [`ExtractorError::InvalidJournal`].
-pub fn read_journal(path: &Path) -> Result<Vec<JournalRecord>> {
-    let raw = std::fs::read_to_string(path)?;
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
+/// because power was lost mid-write), it is safely ignored and excluded from
+/// `valid_prefix_len` so `--resume` can cut it off before appending.
+/// Corruption on any earlier line returns [`ExtractorError::InvalidJournal`].
+pub fn read_journal_with_offset(path: &Path) -> Result<ParsedJournal> {
+    let raw = std::fs::read(path)?;
 
-    let mut records = Vec::with_capacity(lines.len());
-    for (i, line) in lines.iter().enumerate() {
-        let is_last = i + 1 == lines.len();
-        match serde_json::from_str::<JournalRecord>(line) {
-            Ok(record) => records.push(record),
+    // Split into (start_offset, end_offset_including_newline, slice_without_crlf) entries.
+    let mut non_empty_lines: Vec<(usize, usize, &[u8])> = Vec::new();
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let rel_nl = raw[offset..].iter().position(|&b| b == b'\n');
+        let (line_end_no_nl, next_offset) = match rel_nl {
+            Some(pos) => (offset + pos, offset + pos + 1),
+            None => (raw.len(), raw.len()),
+        };
+        let mut content = &raw[offset..line_end_no_nl];
+        if let Some(stripped) = content.strip_suffix(b"\r") {
+            content = stripped;
+        }
+        if !content.iter().all(|b| b.is_ascii_whitespace()) {
+            non_empty_lines.push((offset, next_offset, content));
+        }
+        offset = next_offset;
+    }
+
+    let mut records = Vec::with_capacity(non_empty_lines.len());
+    let mut valid_prefix_len = 0u64;
+    let mut had_trailing_partial = false;
+
+    for (i, &(_, next_offset, content)) in non_empty_lines.iter().enumerate() {
+        let is_last = i + 1 == non_empty_lines.len();
+        let line_str = match std::str::from_utf8(content) {
+            Ok(s) => s.trim(),
             Err(_) if is_last => {
-                // Safely ignore a half-written final line from a crash mid-append.
+                had_trailing_partial = true;
+                break;
+            }
+            Err(err) => {
+                return Err(ExtractorError::InvalidJournal(format!(
+                    "Invalid UTF-8 on line {}: {err}",
+                    i + 1
+                )));
+            }
+        };
+
+        match serde_json::from_str::<JournalRecord>(line_str) {
+            Ok(record) => {
+                records.push(record);
+                valid_prefix_len = next_offset as u64;
+            }
+            Err(_) if is_last => {
+                had_trailing_partial = true;
                 break;
             }
             Err(err) => {
@@ -263,7 +370,20 @@ pub fn read_journal(path: &Path) -> Result<Vec<JournalRecord>> {
         }
     }
 
-    Ok(records)
+    Ok(ParsedJournal {
+        records,
+        valid_prefix_len,
+        had_trailing_partial,
+    })
+}
+
+/// Read all valid records from a journal file.
+///
+/// If the **last** non-empty line is truncated / invalid JSON (for example,
+/// because power was lost mid-write), it is safely ignored. Corruption on any
+/// earlier line returns [`ExtractorError::InvalidJournal`].
+pub fn read_journal(path: &Path) -> Result<Vec<JournalRecord>> {
+    Ok(read_journal_with_offset(path)?.records)
 }
 
 #[cfg(test)]

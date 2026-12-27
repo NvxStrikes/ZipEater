@@ -39,6 +39,18 @@ pub fn validate_archive<'a>(
     archive: &'a ArchiveInfo,
     output_dir: &Path,
 ) -> Result<Vec<ValidatedEntry<'a>>> {
+    validate_archive_with_options(archive, output_dir, true)
+}
+
+/// Validate every entry in `archive` against `output_dir`.
+///
+/// When `reject_existing` is `false` (used by `--resume`), existing files are
+/// allowed through validation so resume can verify their size and CRC32.
+pub(crate) fn validate_archive_with_options<'a>(
+    archive: &'a ArchiveInfo,
+    output_dir: &Path,
+    reject_existing: bool,
+) -> Result<Vec<ValidatedEntry<'a>>> {
     let mut validated = Vec::with_capacity(archive.entries.len());
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut ranges: Vec<ByteRange> = Vec::with_capacity(archive.entries.len());
@@ -77,14 +89,16 @@ pub fn validate_archive<'a>(
             });
         }
 
-        // 6. Refuse to overwrite any existing file on disk.
-        if !entry.is_dir && target_path.symlink_metadata().is_ok() {
-            return Err(ExtractorError::TargetAlreadyExists { path: target_path });
-        }
-        if entry.is_dir {
-            if let Ok(meta) = target_path.symlink_metadata() {
-                if !meta.is_dir() {
-                    return Err(ExtractorError::TargetAlreadyExists { path: target_path });
+        // 6. Refuse to overwrite any existing file on disk (unless resuming).
+        if reject_existing {
+            if !entry.is_dir && target_path.symlink_metadata().is_ok() {
+                return Err(ExtractorError::TargetAlreadyExists { path: target_path });
+            }
+            if entry.is_dir {
+                if let Ok(meta) = target_path.symlink_metadata() {
+                    if !meta.is_dir() {
+                        return Err(ExtractorError::TargetAlreadyExists { path: target_path });
+                    }
                 }
             }
         }

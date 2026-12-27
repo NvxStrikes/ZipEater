@@ -1,0 +1,626 @@
+//! Crash recovery for `--shrink` via `--resume <journal>`.
+//!
+//! Safety guarantees in v0.3:
+//! - Resolves the ZIP path strictly from the journal filename (stripping `.zipeater.journal`).
+//! - Never trusts the journal alone: checks the real ZIP length, every remaining
+//!   Local File Header, and every file already present on disk.
+//! - Rejects journals whose `extracted` or `truncated` records are not a gapless
+//!   prefix of descending `header_offset` order.
+//! - If the journal is incomplete and the source ZIP is untouched, tells the user
+//!   it is safe to start over.
+//! - If a file already exists on disk without being logged, accepts it ONLY if
+//!   both its byte size and CRC32 match the journal; otherwise stops without overwriting.
+//! - Deletes only leftover `.tmp` files matching ZipEater's exact pattern
+//!   (`.zip_extract_<digits>_<digits>.tmp`).
+//! - Redoes the free-space simulation for the remaining entries.
+//! - Cuts off any half-written trailing line in the journal BEFORE appending.
+//! - Opens both ZIP and journal with exclusive access (`share_mode(0)` on Windows).
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use crate::entry::{ArchiveInfo, ZipEntry};
+use crate::error::{ExtractorError, Result};
+use crate::extract;
+use crate::journal::{self, JournalRecord, JournalWriter, JOURNAL_VERSION};
+use crate::reader;
+use crate::shrink::{self, ShrinkSummary};
+use crate::validate::{self, ValidatedEntry};
+
+/// Preview shown to the user before asking for exact `YES` confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumePreview {
+    pub journal_path: PathBuf,
+    pub zip_path: PathBuf,
+    pub output_dir: PathBuf,
+    pub total_entries: usize,
+    pub remaining_entries: usize,
+}
+
+/// Parsed, validated state of a journal ready to resume.
+struct ResumeState {
+    zip_path: PathBuf,
+    output_dir: PathBuf,
+    original_file_len: u64,
+    archive_info: ArchiveInfo,
+    valid_prefix_len: u64,
+    num_extracted: usize,
+    num_truncated: usize,
+}
+
+/// Inspect a journal without modifying anything so the CLI can display the
+/// ZIP path, output folder, and remaining count before asking for `YES`.
+pub fn inspect_resume(journal_path: &Path) -> Result<ResumePreview> {
+    let zip_path = journal::zip_path_from_journal_path(journal_path)?;
+    let parsed = journal::read_journal_with_offset(journal_path)?;
+    let state = parse_and_check_state(journal_path, &zip_path, parsed.records, parsed.valid_prefix_len)?;
+    let remaining_entries = state.archive_info.entries.len().saturating_sub(state.num_truncated);
+
+    Ok(ResumePreview {
+        journal_path: journal_path.to_path_buf(),
+        zip_path: state.zip_path,
+        output_dir: state.output_dir,
+        total_entries: state.archive_info.entries.len(),
+        remaining_entries,
+    })
+}
+
+/// Resume an interrupted `--shrink` run from its journal file.
+///
+/// Caller must have already confirmed the user typed exact `YES`.
+pub fn resume_zip(journal_path: &Path) -> Result<ShrinkSummary> {
+    resume_zip_with_free_space_override(journal_path, None)
+}
+
+/// Internal entry point allowing tests to inject simulated free space.
+pub fn resume_zip_with_free_space_override(
+    journal_path: &Path,
+    free_space_override: Option<(bool, u64, u64, u64, u64)>,
+) -> Result<ShrinkSummary> {
+    let zip_path = journal::zip_path_from_journal_path(journal_path)?;
+    let parsed = journal::read_journal_with_offset(journal_path)?;
+    let state =
+        parse_and_check_state(journal_path, &zip_path, parsed.records, parsed.valid_prefix_len)?;
+
+    // Open the ZIP exclusively (share_mode(0) on Windows).
+    let mut archive_file = shrink::open_exclusive(&state.zip_path)?;
+    let actual_zip_len = archive_file.metadata()?.len();
+
+    // Ensure output directory exists and validate all entries against it.
+    if !state.output_dir.exists() {
+        fs::create_dir_all(&state.output_dir)?;
+    }
+    let canonical_output = fs::canonicalize(&state.output_dir)?;
+    let validated =
+        validate::validate_archive_with_options(&state.archive_info, &canonical_output, false)?;
+
+    // Sort strictly from highest `header_offset` to lowest.
+    let mut ordered: Vec<&ValidatedEntry<'_>> = validated.iter().collect();
+    ordered.sort_by(|a, b| b.entry.header_offset.cmp(&a.entry.header_offset));
+
+    // Verify real ZIP length matches journal state (allowing the exact crash window
+    // between `set_len(header_offset)` and logging `truncated`).
+    let expected_len = if state.num_truncated > 0 {
+        ordered[state.num_truncated - 1].entry.header_offset
+    } else {
+        state.original_file_len
+    };
+    let in_post_truncate_window = state.num_extracted == state.num_truncated + 1
+        && actual_zip_len == ordered[state.num_truncated].entry.header_offset;
+
+    if actual_zip_len != expected_len && !in_post_truncate_window {
+        return Err(ExtractorError::ResumeMismatch(format!(
+            "Real ZIP length ({actual_zip_len}) does not match journal state (expected {expected_len})"
+        )));
+    }
+
+    // Re-check Local File Headers for every entry still inside the real ZIP.
+    for item in &ordered {
+        if item.entry.header_offset < actual_zip_len {
+            reader::verify_local_header_matches(&mut archive_file, actual_zip_len, item.entry)?;
+        }
+    }
+
+    // Clean up only ZipEater's own leftover `.tmp` files in target parent directories.
+    cleanup_zipeater_temp_files(&ordered)?;
+
+    // Decide which entries actually still need disk space for extraction.
+    let mut entries_needing_extraction: Vec<&ZipEntry> = Vec::new();
+    for item in &ordered[state.num_extracted..] {
+        if !item.target_path.exists() {
+            let data_end = item.entry.data_end().ok_or_else(|| ExtractorError::IntegerOverflow {
+                context: format!("payload end for '{}'", item.entry.name),
+            })?;
+            if data_end > actual_zip_len {
+                return Err(ExtractorError::ResumeMismatch(format!(
+                    "Entry '{}' data is missing from ZIP ({} > {})",
+                    item.entry.name, data_end, actual_zip_len
+                )));
+            }
+            entries_needing_extraction.push(item.entry);
+        }
+    }
+
+    // Redo the free-space simulation for the remaining entries.
+    let zip_dir = shrink::parent_or_current_dir(&state.zip_path);
+    let journal_overhead = (ordered.len().saturating_sub(state.num_truncated) as u64)
+        .saturating_mul(180);
+    let (same_volume, out_avail, out_cluster, jrn_avail, jrn_cluster) =
+        if let Some(vals) = free_space_override {
+            vals
+        } else {
+            let same = shrink::are_same_volume(zip_dir, &canonical_output)?;
+            let out_info = shrink::query_volume_space(&canonical_output)?;
+            let jrn_info = if same {
+                out_info
+            } else {
+                shrink::query_volume_space(zip_dir)?
+            };
+            (
+                same,
+                out_info.free_bytes,
+                out_info.cluster_size,
+                jrn_info.free_bytes,
+                jrn_info.cluster_size,
+            )
+        };
+
+    let plan = shrink::calculate_shrink_space(
+        actual_zip_len,
+        &entries_needing_extraction,
+        journal_overhead,
+        same_volume,
+        out_cluster,
+        jrn_cluster,
+    )?;
+
+    if !entries_needing_extraction.is_empty() && out_avail < plan.required_output_bytes {
+        return Err(ExtractorError::InsufficientSpace {
+            location: canonical_output.display().to_string(),
+            required: plan.required_output_bytes,
+            available: out_avail,
+        });
+    }
+    if !plan.same_volume && jrn_avail < plan.required_journal_bytes {
+        return Err(ExtractorError::InsufficientSpace {
+            location: zip_dir.display().to_string(),
+            required: plan.required_journal_bytes,
+            available: jrn_avail,
+        });
+    }
+
+    // Open the journal exclusively and truncate any half-written trailing line BEFORE appending.
+    let mut journal_writer = JournalWriter::open_for_append(journal_path, state.valid_prefix_len)?;
+
+    run_resume_loop(
+        &mut archive_file,
+        &ordered,
+        &state,
+        actual_zip_len,
+        &mut journal_writer,
+    )
+}
+
+fn parse_and_check_state(
+    journal_path: &Path,
+    zip_path: &Path,
+    records: Vec<JournalRecord>,
+    valid_prefix_len: u64,
+) -> Result<ResumeState> {
+    if records.is_empty() {
+        return check_incomplete_journal(
+            journal_path,
+            zip_path,
+            None,
+            "journal has no complete header line",
+        );
+    }
+
+    let (version, output_dir_str, original_file_len, is_zip64, cd_offset, cd_size, entry_count) =
+        match &records[0] {
+            JournalRecord::Header {
+                version,
+                output_dir,
+                original_file_len,
+                is_zip64,
+                central_dir_offset,
+                central_dir_size,
+                entry_count,
+                ..
+            } => (
+                *version,
+                output_dir.clone(),
+                *original_file_len,
+                *is_zip64,
+                *central_dir_offset,
+                *central_dir_size,
+                *entry_count,
+            ),
+            _ => {
+                return check_incomplete_journal(
+                    journal_path,
+                    zip_path,
+                    None,
+                    "first record in journal is not a header",
+                );
+            }
+        };
+
+    if version != JOURNAL_VERSION {
+        return Err(ExtractorError::InvalidJournal(format!(
+            "Unsupported journal version {version} (expected {JOURNAL_VERSION})"
+        )));
+    }
+
+    let mut entries: Vec<ZipEntry> = Vec::new();
+    let mut extracted_recs: Vec<(usize, u64)> = Vec::new();
+    let mut truncated_recs: Vec<(usize, u64)> = Vec::new();
+    let mut seen_progress = false;
+
+    for rec in records.into_iter().skip(1) {
+        match rec {
+            JournalRecord::Header { .. } => {
+                return Err(ExtractorError::InvalidJournal(
+                    "Duplicate header record in journal".to_string(),
+                ));
+            }
+            JournalRecord::Entry(e) => {
+                if seen_progress {
+                    return Err(ExtractorError::InvalidJournal(
+                        "Entry metadata record appeared after progress records".to_string(),
+                    ));
+                }
+                entries.push(e.to_zip_entry());
+            }
+            JournalRecord::Extracted {
+                index,
+                header_offset,
+                ..
+            } => {
+                seen_progress = true;
+                extracted_recs.push((index, header_offset));
+            }
+            JournalRecord::Truncated { index, new_zip_len } => {
+                seen_progress = true;
+                truncated_recs.push((index, new_zip_len));
+            }
+        }
+    }
+
+    if entries.len() < entry_count {
+        return check_incomplete_journal(
+            journal_path,
+            zip_path,
+            Some(original_file_len),
+            &format!("expected {entry_count} entries, found only {}", entries.len()),
+        );
+    }
+    if entries.len() > entry_count {
+        return Err(ExtractorError::InvalidJournal(format!(
+            "Expected {entry_count} entries, found {}",
+            entries.len()
+        )));
+    }
+
+    // Build descending header_offset order to verify progress records form a gapless prefix.
+    let mut ordered_refs: Vec<&ZipEntry> = entries.iter().collect();
+    ordered_refs.sort_by(|a, b| b.header_offset.cmp(&a.header_offset));
+
+    for (pos, &(idx, off)) in extracted_recs.iter().enumerate() {
+        let Some(expected) = ordered_refs.get(pos) else {
+            return Err(ExtractorError::ResumeMismatch(
+                "Journal has more extracted records than entries".to_string(),
+            ));
+        };
+        if idx != expected.index || off != expected.header_offset {
+            return Err(ExtractorError::ResumeMismatch(format!(
+                "Journal extracted records are not a gapless prefix of descending order at position {pos} (got index {idx} offset {off}, expected index {} offset {})",
+                expected.index, expected.header_offset
+            )));
+        }
+    }
+
+    for (pos, &(idx, new_len)) in truncated_recs.iter().enumerate() {
+        let Some(expected) = ordered_refs.get(pos) else {
+            return Err(ExtractorError::ResumeMismatch(
+                "Journal has more truncated records than entries".to_string(),
+            ));
+        };
+        if idx != expected.index || new_len != expected.header_offset {
+            return Err(ExtractorError::ResumeMismatch(format!(
+                "Journal truncated records are not a gapless prefix of descending order at position {pos} (got index {idx} len {new_len}, expected index {} offset {})",
+                expected.index, expected.header_offset
+            )));
+        }
+    }
+
+    if truncated_recs.len() > extracted_recs.len() {
+        return Err(ExtractorError::ResumeMismatch(
+            "Journal has more truncated records than extracted records".to_string(),
+        ));
+    }
+    if extracted_recs.len() - truncated_recs.len() > 1 {
+        return Err(ExtractorError::ResumeMismatch(
+            "Journal has multiple extracted entries without corresponding truncation records"
+                .to_string(),
+        ));
+    }
+
+    let archive_info = ArchiveInfo {
+        file_len: original_file_len,
+        is_zip64,
+        central_dir_offset: cd_offset,
+        central_dir_size: cd_size,
+        entries,
+    };
+
+    Ok(ResumeState {
+        zip_path: zip_path.to_path_buf(),
+        output_dir: PathBuf::from(output_dir_str),
+        original_file_len,
+        archive_info,
+        valid_prefix_len,
+        num_extracted: extracted_recs.len(),
+        num_truncated: truncated_recs.len(),
+    })
+}
+
+fn check_incomplete_journal(
+    journal_path: &Path,
+    zip_path: &Path,
+    expected_zip_len: Option<u64>,
+    detail: &str,
+) -> Result<ResumeState> {
+    if let Ok(meta) = fs::metadata(zip_path) {
+        let untouched = match expected_zip_len {
+            Some(expected) => meta.len() == expected,
+            None => true,
+        };
+        if untouched {
+            return Err(ExtractorError::JournalIncompleteSafeToRestart {
+                journal_path: journal_path.to_path_buf(),
+                zip_path: zip_path.to_path_buf(),
+                detail: detail.to_string(),
+            });
+        }
+    }
+    Err(ExtractorError::ResumeMismatch(format!(
+        "Journal is incomplete ({detail}) and the ZIP does not match an untouched archive"
+    )))
+}
+
+fn cleanup_zipeater_temp_files(ordered: &[&ValidatedEntry<'_>]) -> Result<()> {
+    let mut dirs: HashSet<PathBuf> = HashSet::new();
+    for item in ordered {
+        if let Some(parent) = item.target_path.parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if let Some(name_str) = name.to_str() {
+                if extract::is_zipeater_temp_file(name_str) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_resume_loop(
+    archive_file: &mut File,
+    ordered: &[&ValidatedEntry<'_>],
+    state: &ResumeState,
+    initial_zip_len: u64,
+    journal_writer: &mut JournalWriter,
+) -> Result<ShrinkSummary> {
+    let mut files_extracted = 0usize;
+    let mut dirs_created = 0usize;
+    let mut bytes_written = 0u64;
+    let mut current_zip_len = initial_zip_len;
+    let mut any_truncated = state.num_truncated > 0;
+
+    let wrap_err = |err: ExtractorError, truncated: bool, zip_len: u64, jpath: &Path| {
+        if truncated {
+            ExtractorError::ShrinkPartialFailure {
+                journal_path: jpath.to_path_buf(),
+                current_zip_len: zip_len,
+                cause: Box::new(err),
+            }
+        } else {
+            err
+        }
+    };
+
+    // Handle the exact crash entry where `extracted` was logged, but `truncated` was not.
+    if state.num_extracted == state.num_truncated + 1 {
+        let item = ordered[state.num_truncated];
+        let entry = item.entry;
+        verify_on_disk_entry(item).map_err(|err| {
+            wrap_err(err, any_truncated, current_zip_len, journal_writer.path())
+        })?;
+
+        if current_zip_len > entry.header_offset {
+            archive_file.set_len(entry.header_offset).map_err(|err| {
+                wrap_err(
+                    ExtractorError::Io(err),
+                    any_truncated,
+                    current_zip_len,
+                    journal_writer.path(),
+                )
+            })?;
+            archive_file.sync_all().map_err(|err| {
+                wrap_err(
+                    ExtractorError::Io(err),
+                    true,
+                    entry.header_offset,
+                    journal_writer.path(),
+                )
+            })?;
+            current_zip_len = entry.header_offset;
+            any_truncated = true;
+        }
+
+        journal_writer
+            .record_truncated(entry.index, current_zip_len)
+            .map_err(|err| {
+                wrap_err(err, any_truncated, current_zip_len, journal_writer.path())
+            })?;
+    }
+
+    // Process remaining unlogged entries from highest `header_offset` to lowest.
+    for item in &ordered[state.num_extracted..] {
+        let entry = item.entry;
+
+        let written = if entry.is_dir {
+            match item.target_path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => 0,
+                Ok(_) => {
+                    return Err(wrap_err(
+                        ExtractorError::TargetAlreadyExists {
+                            path: item.target_path.clone(),
+                        },
+                        any_truncated,
+                        current_zip_len,
+                        journal_writer.path(),
+                    ));
+                }
+                Err(_) => {
+                    fs::create_dir_all(&item.target_path).map_err(|err| {
+                        wrap_err(
+                            ExtractorError::Io(err),
+                            any_truncated,
+                            current_zip_len,
+                            journal_writer.path(),
+                        )
+                    })?;
+                    dirs_created += 1;
+                    0
+                }
+            }
+        } else if item.target_path.symlink_metadata().is_ok() {
+            // Crash happened after finalizing this file, before logging `extracted`.
+            // Accept ONLY if size and CRC32 match exactly; never overwrite!
+            let matches = extract::verify_existing_file_crc_and_size(
+                &item.target_path,
+                entry.uncompressed_size,
+                entry.crc32,
+            )
+            .map_err(|err| {
+                wrap_err(err, any_truncated, current_zip_len, journal_writer.path())
+            })?;
+            if !matches {
+                return Err(wrap_err(
+                    ExtractorError::ResumeMismatch(format!(
+                        "Existing file '{}' does not match journal size/CRC32; refusing to overwrite",
+                        item.target_path.display()
+                    )),
+                    any_truncated,
+                    current_zip_len,
+                    journal_writer.path(),
+                ));
+            }
+            entry.uncompressed_size
+        } else {
+            let n = extract::extract_single_file_with_options(archive_file, item, true).map_err(
+                |err| wrap_err(err, any_truncated, current_zip_len, journal_writer.path()),
+            )?;
+            files_extracted += 1;
+            bytes_written = bytes_written.checked_add(n).ok_or_else(|| {
+                wrap_err(
+                    ExtractorError::IntegerOverflow {
+                        context: "total extracted bytes during resume".to_string(),
+                    },
+                    any_truncated,
+                    current_zip_len,
+                    journal_writer.path(),
+                )
+            })?;
+            n
+        };
+
+        journal_writer
+            .record_extracted(entry.index, entry.header_offset, written)
+            .map_err(|err| {
+                wrap_err(err, any_truncated, current_zip_len, journal_writer.path())
+            })?;
+
+        archive_file.set_len(entry.header_offset).map_err(|err| {
+            wrap_err(
+                ExtractorError::Io(err),
+                any_truncated,
+                current_zip_len,
+                journal_writer.path(),
+            )
+        })?;
+        archive_file.sync_all().map_err(|err| {
+            wrap_err(
+                ExtractorError::Io(err),
+                true,
+                entry.header_offset,
+                journal_writer.path(),
+            )
+        })?;
+        current_zip_len = entry.header_offset;
+        any_truncated = true;
+
+        journal_writer
+            .record_truncated(entry.index, current_zip_len)
+            .map_err(|err| {
+                wrap_err(err, any_truncated, current_zip_len, journal_writer.path())
+            })?;
+    }
+
+    Ok(ShrinkSummary {
+        files_extracted,
+        dirs_created,
+        bytes_written,
+        original_zip_bytes: state.original_file_len,
+        final_zip_bytes: current_zip_len,
+        journal_path: journal_writer.path().to_path_buf(),
+    })
+}
+
+fn verify_on_disk_entry(item: &ValidatedEntry<'_>) -> Result<()> {
+    let entry = item.entry;
+    if entry.is_dir {
+        let meta = item.target_path.symlink_metadata().map_err(|_| {
+            ExtractorError::ResumeMismatch(format!(
+                "Directory '{}' logged as extracted is missing on disk",
+                item.target_path.display()
+            ))
+        })?;
+        if !meta.is_dir() {
+            return Err(ExtractorError::ResumeMismatch(format!(
+                "Path '{}' logged as extracted directory is not a directory",
+                item.target_path.display()
+            )));
+        }
+        return Ok(());
+    }
+
+    let ok = extract::verify_existing_file_crc_and_size(
+        &item.target_path,
+        entry.uncompressed_size,
+        entry.crc32,
+    )
+    .map_err(|err| {
+        ExtractorError::ResumeMismatch(format!(
+            "Could not verify extracted file '{}': {err}",
+            item.target_path.display()
+        ))
+    })?;
+    if !ok {
+        return Err(ExtractorError::ResumeMismatch(format!(
+            "Extracted file '{}' is missing or does not match journal size/CRC32",
+            item.target_path.display()
+        )));
+    }
+    Ok(())
+}

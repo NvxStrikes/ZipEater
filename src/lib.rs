@@ -17,6 +17,7 @@ pub mod error;
 pub mod extract;
 pub mod journal;
 pub mod reader;
+pub mod resume;
 pub mod shrink;
 pub mod validate;
 
@@ -25,6 +26,7 @@ use std::path::Path;
 
 use error::Result;
 use extract::ExtractSummary;
+pub use resume::{inspect_resume, resume_zip, ResumePreview};
 pub use shrink::{shrink_zip, ShrinkSummary};
 
 /// Open `zip_path` read-only, inspect and validate every entry, then extract into `output_dir`.

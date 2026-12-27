@@ -219,6 +219,59 @@ fn stream_and_hash<R: Read, W: Write>(
     Ok((hasher.finalize(), total_written))
 }
 
+/// Returns true if `file_name` strictly matches ZipEater's own temporary file
+/// pattern: `.zip_extract_<digits>_<digits>.tmp`.
+pub(crate) fn is_zipeater_temp_file(file_name: &str) -> bool {
+    let Some(rest) = file_name.strip_prefix(".zip_extract_") else {
+        return false;
+    };
+    let Some(middle) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((pid_part, seq_part)) = middle.split_once('_') else {
+        return false;
+    };
+    !pid_part.is_empty()
+        && !seq_part.is_empty()
+        && pid_part.bytes().all(|b| b.is_ascii_digit())
+        && seq_part.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Stream an existing file on disk and verify its exact byte size and CRC32.
+pub(crate) fn verify_existing_file_crc_and_size(
+    path: &Path,
+    expected_size: u64,
+    expected_crc32: u32,
+) -> Result<bool> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    if meta.len() != expected_size {
+        return Ok(false);
+    }
+
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; STREAM_BUFFER_SIZE];
+    let mut hasher = Crc32::new();
+    let mut total = 0u64;
+
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total = total.checked_add(n as u64).ok_or_else(|| {
+            ExtractorError::IntegerOverflow {
+                context: format!("verifying existing file {}", path.display()),
+            }
+        })?;
+        hasher.update(&buffer[..n]);
+    }
+
+    Ok(total == expected_size && hasher.finalize() == expected_crc32)
+}
+
 /// Create a brand-new temp file in `dir` using `create_new(true)` so nothing is clobbered.
 fn create_unique_temp_file(dir: &Path) -> io::Result<(File, PathBuf)> {
     let pid = std::process::id();

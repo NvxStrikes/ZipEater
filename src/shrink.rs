@@ -202,12 +202,71 @@ pub fn shrink_zip(zip_path: &Path, output_dir: &Path) -> Result<ShrinkSummary> {
     shrink_zip_with_free_space_override(zip_path, output_dir, None)
 }
 
+/// Check if `<zip>.zipeater.journal` already exists BEFORE trying to parse the ZIP.
+///
+/// After a crash, the ZIP may no longer have a Central Directory, so inspecting
+/// the journal first gives the user the exact `--resume` command (or tells them
+/// the run already finished) instead of a confusing "missing EOCD" error.
+fn check_existing_journal_before_parse(zip_path: &Path) -> Result<()> {
+    let jpath = journal::journal_path_for(zip_path);
+    if !jpath.exists() {
+        return Ok(());
+    }
+
+    let detail = match journal::read_journal(&jpath) {
+        Ok(records) => {
+            let mut expected_entries: Option<usize> = None;
+            let mut truncated_count = 0usize;
+            for rec in &records {
+                match rec {
+                    journal::JournalRecord::Header { entry_count, .. } => {
+                        expected_entries = Some(*entry_count);
+                    }
+                    journal::JournalRecord::Truncated { .. } => {
+                        truncated_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            match expected_entries {
+                Some(total) if truncated_count >= total => {
+                    format!(
+                        "The shrink run recorded in this journal is ALREADY FINISHED ({truncated_count}/{total} entries truncated)."
+                    )
+                }
+                Some(total) => {
+                    let remaining = total.saturating_sub(truncated_count);
+                    format!(
+                        "The shrink run is UNFINISHED ({remaining} of {total} entry/entries remaining).\nTo resume, run:\n  zipeater --resume \"{}\"",
+                        jpath.display()
+                    )
+                }
+                None => format!(
+                    "The journal exists but has no complete header. Inspect or remove it before starting over."
+                ),
+            }
+        }
+        Err(_) => {
+            "The journal exists but could not be parsed cleanly. Inspect or move it before starting over."
+                .to_string()
+        }
+    };
+
+    Err(ExtractorError::InvalidJournal(format!(
+        "Journal already exists at {}: {detail}",
+        jpath.display()
+    )))
+}
+
 /// Internal entry point allowing tests to inject simulated free space without filling a real drive.
 pub fn shrink_zip_with_free_space_override(
     zip_path: &Path,
     output_dir: &Path,
     free_space_override: Option<(bool, u64, u64, u64, u64)>,
 ) -> Result<ShrinkSummary> {
+    // 0. Check for an existing journal BEFORE trying to parse the ZIP.
+    check_existing_journal_before_parse(zip_path)?;
+
     // 1. Open source ZIP with exclusive access.
     let mut archive_file = open_exclusive(zip_path)?;
 
@@ -227,9 +286,10 @@ pub fn shrink_zip_with_free_space_override(
     let entries_desc: Vec<&ZipEntry> = ordered.iter().map(|v| v.entry).collect();
 
     // 5. Simulate free-space requirements across the entire run.
+    let canonical_zip = fs::canonicalize(zip_path)?;
     let journal_raw_bytes =
-        journal::estimate_journal_bytes(zip_path, &canonical_output, &archive_info)?;
-    let zip_dir = parent_or_current_dir(zip_path);
+        journal::estimate_journal_bytes(&canonical_zip, &canonical_output, &archive_info)?;
+    let zip_dir = parent_or_current_dir(&canonical_zip);
 
     let (same_volume, out_avail, out_cluster, jrn_avail, jrn_cluster) =
         if let Some(vals) = free_space_override {
@@ -276,7 +336,8 @@ pub fn shrink_zip_with_free_space_override(
     }
 
     // 6. Create and sync the journal next to the ZIP BEFORE touching the ZIP file.
-    let mut journal_writer = JournalWriter::create(zip_path, &canonical_output, &archive_info)?;
+    let mut journal_writer =
+        JournalWriter::create(&canonical_zip, &canonical_output, &archive_info)?;
 
     // 7. Process entries from highest `header_offset` to lowest.
     run_shrink_loop(
@@ -408,13 +469,13 @@ fn run_shrink_loop(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct VolumeSpace {
-    free_bytes: u64,
-    cluster_size: u64,
+pub(crate) struct VolumeSpace {
+    pub(crate) free_bytes: u64,
+    pub(crate) cluster_size: u64,
 }
 
 #[cfg(windows)]
-fn query_volume_space(dir: &Path) -> Result<VolumeSpace> {
+pub(crate) fn query_volume_space(dir: &Path) -> Result<VolumeSpace> {
     extern "system" {
         fn GetDiskFreeSpaceExW(
             lp_directory_name: *const u16,
@@ -504,7 +565,7 @@ fn volume_root_wide(extended_dir_wide: &[u16]) -> Result<Vec<u16>> {
 }
 
 #[cfg(windows)]
-fn are_same_volume(dir_a: &Path, dir_b: &Path) -> Result<bool> {
+pub(crate) fn are_same_volume(dir_a: &Path, dir_b: &Path) -> Result<bool> {
     let a = extract::to_extended_length_wide(dir_a)?;
     let b = extract::to_extended_length_wide(dir_b)?;
     let root_a = volume_root_wide(&a)?;
@@ -515,7 +576,7 @@ fn are_same_volume(dir_a: &Path, dir_b: &Path) -> Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn query_volume_space(_dir: &Path) -> Result<VolumeSpace> {
+pub(crate) fn query_volume_space(_dir: &Path) -> Result<VolumeSpace> {
     Ok(VolumeSpace {
         free_bytes: u64::MAX,
         cluster_size: 4096,
@@ -523,7 +584,7 @@ fn query_volume_space(_dir: &Path) -> Result<VolumeSpace> {
 }
 
 #[cfg(not(windows))]
-fn are_same_volume(_dir_a: &Path, _dir_b: &Path) -> Result<bool> {
+pub(crate) fn are_same_volume(_dir_a: &Path, _dir_b: &Path) -> Result<bool> {
     Ok(true)
 }
 

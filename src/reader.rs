@@ -495,6 +495,93 @@ fn read_local_data_offsets<R: Read + Seek>(
     Ok(())
 }
 
+/// Verify a single entry's Local File Header in the real ZIP matches the metadata
+/// recorded in a recovery journal (used by `--resume` when no Central Directory exists).
+pub fn verify_local_header_matches<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    entry: &ZipEntry,
+) -> Result<()> {
+    let lfh_fixed_end = entry
+        .header_offset
+        .checked_add(LOCAL_HEADER_FIXED_LEN as u64)
+        .ok_or_else(|| ExtractorError::IntegerOverflow {
+            context: format!("local header offset for '{}'", entry.name),
+        })?;
+    if lfh_fixed_end > file_len {
+        return Err(ExtractorError::ResumeMismatch(format!(
+            "Local file header for '{}' is outside the ZIP (offset {}, zip len {})",
+            entry.name, entry.header_offset, file_len
+        )));
+    }
+
+    let mut lfh = [0u8; LOCAL_HEADER_FIXED_LEN];
+    reader.seek(SeekFrom::Start(entry.header_offset))?;
+    reader.read_exact(&mut lfh)?;
+
+    if read_u32_le(&lfh, 0) != SIG_LOCAL_FILE_HEADER {
+        return Err(ExtractorError::ResumeMismatch(format!(
+            "Invalid local file header signature for '{}' at offset {}",
+            entry.name, entry.header_offset
+        )));
+    }
+
+    let lfh_flags = read_u16_le(&lfh, 6);
+    let lfh_method = read_u16_le(&lfh, 8);
+    let lfh_crc = read_u32_le(&lfh, 14);
+    let lfh_name_len = read_u16_le(&lfh, 26) as u64;
+    let lfh_extra_len = read_u16_le(&lfh, 28) as u64;
+
+    if (lfh_flags & (0x0001 | 0x0040)) != 0 {
+        return Err(ExtractorError::EncryptedEntry {
+            name: entry.name.clone(),
+        });
+    }
+
+    if lfh_method != entry.method.as_raw() {
+        return Err(ExtractorError::ResumeMismatch(format!(
+            "Method mismatch for '{}': local header has {}, journal has {}",
+            entry.name,
+            lfh_method,
+            entry.method.as_raw()
+        )));
+    }
+
+    if !entry.has_data_descriptor() && (lfh_flags & 0x0008) == 0 && lfh_crc != entry.crc32 {
+        return Err(ExtractorError::ResumeMismatch(format!(
+            "CRC32 mismatch for '{}': local header has 0x{lfh_crc:08x}, journal has 0x{:08x}",
+            entry.name, entry.crc32
+        )));
+    }
+
+    let computed_data_offset = lfh_fixed_end
+        .checked_add(lfh_name_len)
+        .and_then(|v| v.checked_add(lfh_extra_len))
+        .ok_or_else(|| ExtractorError::IntegerOverflow {
+            context: format!("data offset for '{}'", entry.name),
+        })?;
+    if computed_data_offset != entry.data_offset {
+        return Err(ExtractorError::ResumeMismatch(format!(
+            "Data offset mismatch for '{}': local header computes {}, journal has {}",
+            entry.name, computed_data_offset, entry.data_offset
+        )));
+    }
+
+    let data_end = entry
+        .data_end()
+        .ok_or_else(|| ExtractorError::IntegerOverflow {
+            context: format!("data end for '{}'", entry.name),
+        })?;
+    if data_end > file_len {
+        return Err(ExtractorError::ResumeMismatch(format!(
+            "Entry '{}' extends past current ZIP length ({} > {})",
+            entry.name, data_end, file_len
+        )));
+    }
+
+    Ok(())
+}
+
 fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([buf[offset], buf[offset + 1]])
 }

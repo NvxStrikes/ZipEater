@@ -65,6 +65,14 @@ pub enum ExtractorError {
         current_zip_len: u64,
         cause: Box<ExtractorError>,
     },
+    /// Journal was incomplete, but the source ZIP is completely untouched.
+    JournalIncompleteSafeToRestart {
+        journal_path: PathBuf,
+        zip_path: PathBuf,
+        detail: String,
+    },
+    /// Resume refused because the ZIP, journal, or existing files do not match.
+    ResumeMismatch(String),
 }
 
 impl fmt::Display for ExtractorError {
@@ -146,6 +154,17 @@ impl fmt::Display for ExtractorError {
                 "{cause}\nWARNING: The source ZIP is now PARTIAL ({current_zip_len} byte(s) remaining).\nDO NOT delete the journal file — it is needed to recover the remaining entries:\n  {}",
                 journal_path.display()
             ),
+            ExtractorError::JournalIncompleteSafeToRestart {
+                journal_path,
+                zip_path,
+                detail,
+            } => write!(
+                f,
+                "Incomplete journal ({detail}), but the source ZIP ({}) is untouched.\nIt is safe to start over (remove or move the incomplete journal first: {}).",
+                zip_path.display(),
+                journal_path.display()
+            ),
+            ExtractorError::ResumeMismatch(msg) => write!(f, "Cannot resume: {msg}"),
         }
     }
 }
