@@ -47,6 +47,24 @@ pub enum ExtractorError {
     HeaderMismatch { name: String, detail: String },
     /// A number overflowed while calculating offsets or sizes.
     IntegerOverflow { context: String },
+    /// User did not confirm `--shrink` with exact `YES`.
+    ShrinkCancelled,
+    /// Not enough free disk space to complete the shrink run safely.
+    InsufficientSpace {
+        location: String,
+        required: u64,
+        available: u64,
+    },
+    /// A journal file already exists next to the archive (we never overwrite it).
+    JournalAlreadyExists { path: PathBuf },
+    /// The shrink journal file is corrupted or unreadable.
+    InvalidJournal(String),
+    /// Shrink failed after at least one entry had already been truncated from the ZIP.
+    ShrinkPartialFailure {
+        journal_path: PathBuf,
+        current_zip_len: u64,
+        cause: Box<ExtractorError>,
+    },
 }
 
 impl fmt::Display for ExtractorError {
@@ -102,6 +120,32 @@ impl fmt::Display for ExtractorError {
             ExtractorError::IntegerOverflow { context } => {
                 write!(f, "Integer overflow while computing {context}")
             }
+            ExtractorError::ShrinkCancelled => {
+                write!(f, "Shrink cancelled: confirmation was not exact 'YES'")
+            }
+            ExtractorError::InsufficientSpace {
+                location,
+                required,
+                available,
+            } => write!(
+                f,
+                "Insufficient free space on {location}: need {required} byte(s), only {available} byte(s) available"
+            ),
+            ExtractorError::JournalAlreadyExists { path } => write!(
+                f,
+                "Refusing to overwrite existing journal file: {}",
+                path.display()
+            ),
+            ExtractorError::InvalidJournal(msg) => write!(f, "Invalid shrink journal: {msg}"),
+            ExtractorError::ShrinkPartialFailure {
+                journal_path,
+                current_zip_len,
+                cause,
+            } => write!(
+                f,
+                "{cause}\nWARNING: The source ZIP is now PARTIAL ({current_zip_len} byte(s) remaining).\nDO NOT delete the journal file — it is needed to recover the remaining entries:\n  {}",
+                journal_path.display()
+            ),
         }
     }
 }

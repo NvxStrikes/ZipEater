@@ -82,7 +82,7 @@ pub fn extract_entries<R: Read + Seek>(
             continue;
         }
 
-        let written = extract_single_file(reader, item)?;
+        let written = extract_single_file_with_options(reader, item, false)?;
         files_extracted += 1;
         bytes_written = bytes_written.checked_add(written).ok_or_else(|| {
             ExtractorError::IntegerOverflow {
@@ -99,9 +99,13 @@ pub fn extract_entries<R: Read + Seek>(
 }
 
 /// Stream one file entry to a temp file, verify CRC32 + size, flush, and commit safely.
-fn extract_single_file<R: Read + Seek>(
+///
+/// When `write_through` is true (used by `--shrink`), Windows `MoveFileExW` also
+/// passes `MOVEFILE_WRITE_THROUGH` so the rename metadata is flushed before returning.
+pub(crate) fn extract_single_file_with_options<R: Read + Seek>(
     reader: &mut R,
     item: &ValidatedEntry<'_>,
+    write_through: bool,
 ) -> Result<u64> {
     let entry = item.entry;
     let target = &item.target_path;
@@ -165,7 +169,7 @@ fn extract_single_file<R: Read + Seek>(
     // On Windows, a file handle must be closed before renaming/linking.
     drop(temp_file);
 
-    commit_without_overwrite(guard.path(), target)?;
+    commit_without_overwrite(guard.path(), target, write_through)?;
     guard.mark_committed();
 
     Ok(actual_size)
@@ -247,7 +251,7 @@ fn create_unique_temp_file(dir: &Path) -> io::Result<(File, PathBuf)> {
 /// - Relative paths — joined against the current directory first
 /// - Forward slashes — converted to backslashes (`\\?\` disables auto-normalization)
 #[cfg(windows)]
-fn to_extended_length_wide(path: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn to_extended_length_wide(path: &Path) -> io::Result<Vec<u16>> {
     use std::ffi::OsStr;
     use std::iter::once;
     use std::os::windows::ffi::OsStrExt;
@@ -299,11 +303,18 @@ fn to_extended_length_wide(path: &Path) -> io::Result<Vec<u16>> {
 /// Move `temp_path` to `target_path` without overwriting an existing file.
 ///
 /// On Windows, `std::fs::rename` passes `MOVEFILE_REPLACE_EXISTING`, which
-/// silently overwrites existing files. Calling `MoveFileExW` directly with
-/// `dwFlags = 0` lets the OS refuse existing targets atomically across NTFS,
-/// exFAT, and FAT32 alike — with no TOCTOU race and no extra crates.
+/// silently overwrites existing files. Calling `MoveFileExW` directly without
+/// `MOVEFILE_REPLACE_EXISTING` lets the OS refuse existing targets atomically
+/// across NTFS, exFAT, and FAT32 alike — with no TOCTOU race and no extra crates.
+///
+/// When `write_through` is true (used in `--shrink` mode), `MOVEFILE_WRITE_THROUGH`
+/// is set so the call waits until the file's directory update is flushed to disk.
 #[cfg(windows)]
-fn commit_without_overwrite(temp_path: &Path, target_path: &Path) -> Result<()> {
+fn commit_without_overwrite(
+    temp_path: &Path,
+    target_path: &Path,
+    write_through: bool,
+) -> Result<()> {
     extern "system" {
         fn MoveFileExW(
             lp_existing_file_name: *const u16,
@@ -312,14 +323,20 @@ fn commit_without_overwrite(temp_path: &Path, target_path: &Path) -> Result<()> 
         ) -> i32;
     }
 
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
     const ERROR_FILE_EXISTS: i32 = 80;
     const ERROR_ALREADY_EXISTS: i32 = 183;
 
     let src = to_extended_length_wide(temp_path)?;
     let dst = to_extended_length_wide(target_path)?;
 
-    // `dw_flags = 0` deliberately omits `MOVEFILE_REPLACE_EXISTING`.
-    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+    // Deliberately omits `MOVEFILE_REPLACE_EXISTING` (0x1).
+    let flags = if write_through {
+        MOVEFILE_WRITE_THROUGH
+    } else {
+        0
+    };
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
     if ok != 0 {
         return Ok(());
     }
@@ -337,7 +354,11 @@ fn commit_without_overwrite(temp_path: &Path, target_path: &Path) -> Result<()> 
 
 /// Move `temp_path` to `target_path` without overwriting on non-Windows targets.
 #[cfg(not(windows))]
-fn commit_without_overwrite(temp_path: &Path, target_path: &Path) -> Result<()> {
+fn commit_without_overwrite(
+    temp_path: &Path,
+    target_path: &Path,
+    _write_through: bool,
+) -> Result<()> {
     match fs::hard_link(temp_path, target_path) {
         Ok(()) => {
             let _ = fs::remove_file(temp_path);
@@ -384,7 +405,7 @@ mod tests {
         let target_path = dir.0.join("final.txt");
         fs::write(&temp_path, b"fresh data").unwrap();
 
-        commit_without_overwrite(&temp_path, &target_path).expect("commit should succeed");
+        commit_without_overwrite(&temp_path, &target_path, false).expect("commit should succeed");
 
         assert!(!temp_path.exists());
         assert_eq!(fs::read(&target_path).unwrap(), b"fresh data");
@@ -398,7 +419,7 @@ mod tests {
         fs::write(&temp_path, b"new data").unwrap();
         fs::write(&target_path, b"original data").unwrap();
 
-        let err = commit_without_overwrite(&temp_path, &target_path).unwrap_err();
+        let err = commit_without_overwrite(&temp_path, &target_path, true).unwrap_err();
         assert!(matches!(err, ExtractorError::TargetAlreadyExists { .. }));
         assert_eq!(fs::read(&target_path).unwrap(), b"original data");
         assert!(temp_path.exists());
@@ -440,7 +461,7 @@ mod tests {
         fs::write(&extended_temp, b"long path payload").expect("write temp file");
 
         // Call with plain (non-\\?\) paths to exercise MoveFileExW directly on >260 char paths.
-        commit_without_overwrite(&temp_path, &target_path)
+        commit_without_overwrite(&temp_path, &target_path, true)
             .expect("commit should succeed for path > 260 chars");
 
         assert!(!extended_temp.exists());
@@ -448,7 +469,7 @@ mod tests {
 
         // Also confirm no-overwrite still holds on >260 char paths.
         fs::write(&extended_temp, b"second attempt").expect("write second temp");
-        let err = commit_without_overwrite(&temp_path, &target_path).unwrap_err();
+        let err = commit_without_overwrite(&temp_path, &target_path, true).unwrap_err();
         assert!(matches!(err, ExtractorError::TargetAlreadyExists { .. }));
         assert_eq!(fs::read(&extended_target).unwrap(), b"long path payload");
     }
