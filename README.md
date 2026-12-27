@@ -68,16 +68,16 @@ cargo run -- path\to\archive.zip path\to\output_folder
 - **ZIP and ZIP64 only**, supporting only **Stored (0)** and **Deflate (8)**
 - **No encrypted ZIPs** (neither traditional ZipCrypto nor AES)
 - **No shrink-while-extracting yet** — the source ZIP is strictly read-only in v0.1
-- **Output folder currently needs NTFS** for the atomic no-overwrite commit (`hard_link` + removing the temp link; if a filesystem reports `Unsupported`, it falls back to checking non-existence and `rename`)
+- **Output folder uses Windows `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`** so finalizing never overwrites existing files on NTFS, exFAT, or FAT32 (exFAT/FAT32 are not tested on real drives yet)
 - **Single-file archives only** (multi-disk / split ZIPs are refused)
 - **UTF-8 entry filenames only**
 
 ## Roadmap
 
 - **v0.1 (current)** — Safe read-only extraction for ZIP/ZIP64 (Stored & Deflate), full pre-extraction validation, CRC32 & size verification, no-overwrite commit, tests including corrupted/malicious archives.
-- **v0.2 (planned)** — More robust CLI flags (dry-run / inspect mode, verbose output, safer overwrite/skip policies) and broader archive edge-case testing.
-- **v0.3 (planned)** — Opt-in crash-safe **shrink-while-extracting** prototype with strict safety checks and recovery journal (only after thorough design and testing).
-- **v0.4 (planned)** — Hardened recovery workflow, clearer progress reporting, and expanded real-world archive compatibility.
+- **v0.2 (planned)** — Shrink mode with backup of the zip index.
+- **v0.3 (planned)** — Crash recovery.
+- **v0.4 (planned)** — Huge single files.
 
 ## License
 

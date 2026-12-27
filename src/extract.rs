@@ -238,16 +238,108 @@ fn create_unique_temp_file(dir: &Path) -> io::Result<(File, PathBuf)> {
     ))
 }
 
+/// Convert a Windows path into a `\\?\` extended-length path so `MoveFileExW`
+/// works past the legacy 260-character `MAX_PATH` limit.
+///
+/// Handles:
+/// - Already-extended paths (`\\?\...`, `\\.\...`) — left unchanged
+/// - UNC paths (`\\server\share\...`) — converted to `\\?\UNC\server\share\...`
+/// - Relative paths — joined against the current directory first
+/// - Forward slashes — converted to backslashes (`\\?\` disables auto-normalization)
+#[cfg(windows)]
+fn to_extended_length_wide(path: &Path) -> io::Result<Vec<u16>> {
+    use std::ffi::OsStr;
+    use std::iter::once;
+    use std::os::windows::ffi::OsStrExt;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    // Convert UTF-16 wide units directly so non-UTF-8 Windows paths are preserved.
+    let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    for unit in &mut wide {
+        if *unit == b'/' as u16 {
+            *unit = b'\\' as u16;
+        }
+    }
+
+    let bs = b'\\' as u16;
+    let qm = b'?' as u16;
+    let dot = b'.' as u16;
+
+    // Already verbatim/device path: `\\?\...` or `\\.\...`
+    if wide.len() >= 4
+        && wide[0] == bs
+        && wide[1] == bs
+        && (wide[2] == qm || wide[2] == dot)
+        && wide[3] == bs
+    {
+        wide.push(0);
+        return Ok(wide);
+    }
+
+    // UNC path: `\\server\share\...` -> `\\?\UNC\server\share\...`
+    if wide.len() >= 2 && wide[0] == bs && wide[1] == bs {
+        let mut out: Vec<u16> = OsStr::new(r"\\?\UNC\").encode_wide().collect();
+        out.extend_from_slice(&wide[2..]);
+        out.push(0);
+        return Ok(out);
+    }
+
+    // Drive-letter absolute path: `C:\...` -> `\\?\C:\...`
+    let mut out: Vec<u16> = OsStr::new(r"\\?\").encode_wide().collect();
+    out.extend_from_slice(&wide);
+    out.extend(once(0));
+    Ok(out)
+}
+
 /// Move `temp_path` to `target_path` without overwriting an existing file.
 ///
-/// On Windows, `std::fs::rename` overwrites existing destinations, so we use
-/// `hard_link` + `remove_file` first: `hard_link` fails atomically if the
-/// target already exists on NTFS. If a filesystem does not support hard links
-/// (such as FAT32/exFAT), we verify non-existence and fall back to `rename`.
+/// On Windows, `std::fs::rename` passes `MOVEFILE_REPLACE_EXISTING`, which
+/// silently overwrites existing files. Calling `MoveFileExW` directly with
+/// `dwFlags = 0` lets the OS refuse existing targets atomically across NTFS,
+/// exFAT, and FAT32 alike — with no TOCTOU race and no extra crates.
+#[cfg(windows)]
+fn commit_without_overwrite(temp_path: &Path, target_path: &Path) -> Result<()> {
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+
+    let src = to_extended_length_wide(temp_path)?;
+    let dst = to_extended_length_wide(target_path)?;
+
+    // `dw_flags = 0` deliberately omits `MOVEFILE_REPLACE_EXISTING`.
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(());
+    }
+
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(ERROR_ALREADY_EXISTS) | Some(ERROR_FILE_EXISTS) => {
+            Err(ExtractorError::TargetAlreadyExists {
+                path: target_path.to_path_buf(),
+            })
+        }
+        _ => Err(ExtractorError::Io(err)),
+    }
+}
+
+/// Move `temp_path` to `target_path` without overwriting on non-Windows targets.
+#[cfg(not(windows))]
 fn commit_without_overwrite(temp_path: &Path, target_path: &Path) -> Result<()> {
     match fs::hard_link(temp_path, target_path) {
         Ok(()) => {
-            // Best-effort cleanup of the temporary link name.
             let _ = fs::remove_file(temp_path);
             Ok(())
         }
@@ -256,15 +348,133 @@ fn commit_without_overwrite(temp_path: &Path, target_path: &Path) -> Result<()> 
                 path: target_path.to_path_buf(),
             })
         }
-        Err(err) if err.kind() == ErrorKind::Unsupported => {
-            if target_path.symlink_metadata().is_ok() {
-                return Err(ExtractorError::TargetAlreadyExists {
-                    path: target_path.to_path_buf(),
-                });
-            }
-            fs::rename(temp_path, target_path)?;
-            Ok(())
-        }
         Err(err) => Err(ExtractorError::Io(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "zipeater_extract_unit_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn commit_without_overwrite_moves_temp_to_new_target() {
+        let dir = TestDir::new("move_ok");
+        let temp_path = dir.0.join("staging.tmp");
+        let target_path = dir.0.join("final.txt");
+        fs::write(&temp_path, b"fresh data").unwrap();
+
+        commit_without_overwrite(&temp_path, &target_path).expect("commit should succeed");
+
+        assert!(!temp_path.exists());
+        assert_eq!(fs::read(&target_path).unwrap(), b"fresh data");
+    }
+
+    #[test]
+    fn commit_without_overwrite_refuses_existing_target() {
+        let dir = TestDir::new("no_overwrite");
+        let temp_path = dir.0.join("staging.tmp");
+        let target_path = dir.0.join("existing.txt");
+        fs::write(&temp_path, b"new data").unwrap();
+        fs::write(&target_path, b"original data").unwrap();
+
+        let err = commit_without_overwrite(&temp_path, &target_path).unwrap_err();
+        assert!(matches!(err, ExtractorError::TargetAlreadyExists { .. }));
+        assert_eq!(fs::read(&target_path).unwrap(), b"original data");
+        assert!(temp_path.exists());
+    }
+
+    #[test]
+    fn commit_without_overwrite_handles_paths_longer_than_260_chars() {
+        let dir = TestDir::new("long_path");
+        // Build nested directories so the final file path exceeds Windows MAX_PATH (260).
+        let mut nested = dir.0.clone();
+        while nested.as_os_str().to_string_lossy().len() < 260 {
+            nested.push("very_long_directory_segment_name_for_testing");
+        }
+        let extended_nested = if cfg!(windows) {
+            PathBuf::from(format!(r"\\?\{}", nested.display()))
+        } else {
+            nested.clone()
+        };
+        fs::create_dir_all(&extended_nested).expect("create long nested dirs");
+
+        let temp_path = nested.join("staging_long_file.tmp");
+        let target_path = nested.join("extracted_long_file.txt");
+        let target_len = target_path.as_os_str().to_string_lossy().len();
+        assert!(
+            target_len > 260,
+            "expected target path > 260 chars, got {target_len}"
+        );
+
+        let extended_temp = if cfg!(windows) {
+            PathBuf::from(format!(r"\\?\{}", temp_path.display()))
+        } else {
+            temp_path.clone()
+        };
+        let extended_target = if cfg!(windows) {
+            PathBuf::from(format!(r"\\?\{}", target_path.display()))
+        } else {
+            target_path.clone()
+        };
+        fs::write(&extended_temp, b"long path payload").expect("write temp file");
+
+        // Call with plain (non-\\?\) paths to exercise MoveFileExW directly on >260 char paths.
+        commit_without_overwrite(&temp_path, &target_path)
+            .expect("commit should succeed for path > 260 chars");
+
+        assert!(!extended_temp.exists());
+        assert_eq!(fs::read(&extended_target).unwrap(), b"long path payload");
+
+        // Also confirm no-overwrite still holds on >260 char paths.
+        fs::write(&extended_temp, b"second attempt").expect("write second temp");
+        let err = commit_without_overwrite(&temp_path, &target_path).unwrap_err();
+        assert!(matches!(err, ExtractorError::TargetAlreadyExists { .. }));
+        assert_eq!(fs::read(&extended_target).unwrap(), b"long path payload");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_extended_length_wide_handles_drive_unc_verbatim_and_relative_paths() {
+        let decode = |w: Vec<u16>| -> String {
+            assert_eq!(w.last().copied(), Some(0));
+            String::from_utf16(&w[..w.len() - 1]).expect("valid utf-16")
+        };
+
+        assert_eq!(
+            decode(to_extended_length_wide(Path::new(r"C:\folder\file.txt")).unwrap()),
+            r"\\?\C:\folder\file.txt"
+        );
+        assert_eq!(
+            decode(to_extended_length_wide(Path::new(r"\\?\C:\folder\file.txt")).unwrap()),
+            r"\\?\C:\folder\file.txt"
+        );
+        assert_eq!(
+            decode(to_extended_length_wide(Path::new(r"\\server\share\dir\file.txt")).unwrap()),
+            r"\\?\UNC\server\share\dir\file.txt"
+        );
+        let rel = decode(to_extended_length_wide(Path::new("sub/file.txt")).unwrap());
+        assert!(rel.starts_with(r"\\?\"), "got {rel}");
+        assert!(rel.ends_with(r"\sub\file.txt"), "got {rel}");
     }
 }
