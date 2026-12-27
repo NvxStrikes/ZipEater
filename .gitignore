@@ -1,0 +1,12 @@
+# Build artifacts
+target/
+
+# Temporary extraction files
+*.tmp
+
+# Sample or accidental archives
+*.zip
+
+# Environment variables / secrets
+.env
+.env.*

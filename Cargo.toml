@@ -1,0 +1,11 @@
+[package]
+name = "zipeater"
+version = "0.1.0"
+edition = "2021"
+description = "Safe Windows CLI ZIP and ZIP64 extractor (Stored and Deflate only)"
+license = "MIT"
+repository = "https://github.com/NvxStrikes/ZipEater"
+
+[dependencies]
+# Use pure-Rust miniz_oxide backend so no C compiler is required on Windows.
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }

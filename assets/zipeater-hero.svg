@@ -1,0 +1,277 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 280" width="880" height="280" role="img" aria-label="ZipEater animated mascot eating a ZIP file">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#111927"/>
+      <stop offset="55%" stop-color="#162336"/>
+      <stop offset="100%" stop-color="#101824"/>
+    </linearGradient>
+
+    <linearGradient id="mascot-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FF8C42"/>
+      <stop offset="100%" stop-color="#E05A2B"/>
+    </linearGradient>
+
+    <linearGradient id="zip-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#6FE3C1"/>
+      <stop offset="100%" stop-color="#2BB598"/>
+    </linearGradient>
+
+    <linearGradient id="file-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F5F8FC"/>
+      <stop offset="100%" stop-color="#CBD8E8"/>
+    </linearGradient>
+
+    <clipPath id="card-clip">
+      <rect x="2" y="2" width="876" height="276" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <style>
+    .bg-grid {
+      stroke: #2A3F5A;
+      stroke-opacity: 0.25;
+      stroke-width: 1;
+    }
+
+    .title {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 52px;
+      font-weight: 800;
+      fill: #F8FAFC;
+      letter-spacing: -1px;
+    }
+
+    .subtitle {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 17px;
+      font-weight: 500;
+      fill: #B6C7DC;
+    }
+
+    .credit {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      fill: #7DD3C0;
+      letter-spacing: 0.4px;
+    }
+
+    .pill-text {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      fill: #FFAA66;
+    }
+
+    .zip-label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      font-weight: 800;
+      fill: #0B2520;
+    }
+
+    .mascot-bob {
+      animation: bob 0.8s ease-in-out infinite alternate;
+      transform-box: fill-box;
+      transform-origin: center;
+    }
+
+    .jaw-top {
+      animation: chomp-top 0.55s ease-in-out infinite alternate;
+      transform-origin: 185px 150px;
+    }
+
+    .jaw-bottom {
+      animation: chomp-bottom 0.55s ease-in-out infinite alternate;
+      transform-origin: 185px 150px;
+    }
+
+    .zip-move {
+      animation: feed-zip 2.6s cubic-bezier(0.42, 0, 0.2, 1) infinite;
+      transform-origin: center;
+    }
+
+    .crumb-1 {
+      animation: crumb-pop-1 2.6s ease-out infinite;
+    }
+
+    .crumb-2 {
+      animation: crumb-pop-2 2.6s ease-out infinite;
+    }
+
+    .crumb-3 {
+      animation: crumb-pop-3 2.6s ease-out infinite;
+    }
+
+    .eye-blink {
+      animation: blink 4s ease-in-out infinite;
+      transform-origin: 174px 124px;
+    }
+
+    .foot-l {
+      animation: step-l 0.55s ease-in-out infinite alternate;
+    }
+
+    .foot-r {
+      animation: step-r 0.55s ease-in-out infinite alternate;
+    }
+
+    @keyframes bob {
+      from { transform: translateY(0px); }
+      to { transform: translateY(-5px); }
+    }
+
+    @keyframes chomp-top {
+      from { transform: rotate(-22deg); }
+      to { transform: rotate(-2deg); }
+    }
+
+    @keyframes chomp-bottom {
+      from { transform: rotate(22deg); }
+      to { transform: rotate(2deg); }
+    }
+
+    @keyframes feed-zip {
+      0% {
+        transform: translate(118px, -4px) rotate(6deg) scale(1);
+        opacity: 0;
+      }
+      14% {
+        transform: translate(92px, 0px) rotate(3deg) scale(1);
+        opacity: 1;
+      }
+      55% {
+        transform: translate(22px, 2px) rotate(-4deg) scale(0.96);
+        opacity: 1;
+      }
+      72% {
+        transform: translate(-18px, 4px) rotate(-10deg) scale(0.55);
+        opacity: 0;
+      }
+      100% {
+        transform: translate(-24px, 4px) rotate(-10deg) scale(0.2);
+        opacity: 0;
+      }
+    }
+
+    @keyframes crumb-pop-1 {
+      0%, 58% { transform: translate(0, 0) scale(0.4); opacity: 0; }
+      68% { transform: translate(-28px, -22px) scale(1); opacity: 1; }
+      92%, 100% { transform: translate(-62px, -44px) scale(0.7); opacity: 0; }
+    }
+
+    @keyframes crumb-pop-2 {
+      0%, 60% { transform: translate(0, 0) scale(0.4); opacity: 0; }
+      72% { transform: translate(-36px, -4px) scale(1); opacity: 1; }
+      95%, 100% { transform: translate(-80px, -12px) scale(0.75); opacity: 0; }
+    }
+
+    @keyframes crumb-pop-3 {
+      0%, 62% { transform: translate(0, 0) scale(0.3); opacity: 0; }
+      74% { transform: translate(-18px, 18px) scale(1); opacity: 1; }
+      96%, 100% { transform: translate(-48px, 32px) scale(0.6); opacity: 0; }
+    }
+
+    @keyframes blink {
+      0%, 44%, 48%, 100% { transform: scaleY(1); }
+      46% { transform: scaleY(0.15); }
+    }
+
+    @keyframes step-l {
+      from { transform: translateX(-2px); }
+      to { transform: translateX(3px); }
+    }
+
+    @keyframes step-r {
+      from { transform: translateX(3px); }
+      to { transform: translateX(-2px); }
+    }
+  </style>
+
+  <!-- Card frame (works cleanly on both light and dark backgrounds) -->
+  <rect x="2" y="2" width="876" height="276" rx="18" fill="url(#bg-grad)" stroke="#334E68" stroke-width="2"/>
+
+  <!-- Subtle background grid -->
+  <g clip-path="url(#card-clip)">
+    <line x1="0" y1="70" x2="880" y2="70" class="bg-grid"/>
+    <line x1="0" y1="140" x2="880" y2="140" class="bg-grid"/>
+    <line x1="0" y1="210" x2="880" y2="210" class="bg-grid"/>
+    <line x1="160" y1="0" x2="160" y2="280" class="bg-grid"/>
+    <line x1="340" y1="0" x2="340" y2="280" class="bg-grid"/>
+    <line x1="520" y1="0" x2="520" y2="280" class="bg-grid"/>
+    <line x1="700" y1="0" x2="700" y2="280" class="bg-grid"/>
+    <!-- Ground line -->
+    <line x1="58" y1="208" x2="345" y2="208" stroke="#3D5A73" stroke-width="2" stroke-linecap="round"/>
+  </g>
+
+  <!-- Floating tiny extracted file chips / crumbs -->
+  <g class="crumb-1">
+    <rect x="130" y="138" width="16" height="20" rx="3" fill="url(#file-grad)"/>
+    <line x1="133" y1="145" x2="143" y2="145" stroke="#5E7A96" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="133" y1="150" x2="141" y2="150" stroke="#5E7A96" stroke-width="1.5" stroke-linecap="round"/>
+  </g>
+  <g class="crumb-2">
+    <rect x="122" y="150" width="14" height="18" rx="3" fill="#E3EDF7"/>
+    <line x1="125" y1="156" x2="133" y2="156" stroke="#5E7A96" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="125" y1="161" x2="131" y2="161" stroke="#5E7A96" stroke-width="1.5" stroke-linecap="round"/>
+  </g>
+  <g class="crumb-3">
+    <circle cx="134" cy="162" r="4" fill="#6FE3C1"/>
+  </g>
+
+  <!-- Animated mascot -->
+  <g class="mascot-bob">
+    <!-- Little feet -->
+    <rect class="foot-l" x="150" y="196" width="22" height="12" rx="6" fill="#C4451F"/>
+    <rect class="foot-r" x="184" y="196" width="22" height="12" rx="6" fill="#C4451F"/>
+
+    <!-- Top jaw (upper half circle) -->
+    <path class="jaw-top" d="M 185 150 L 238 150 A 53 53 0 1 0 132 150 Z" fill="url(#mascot-grad)"/>
+
+    <!-- Bottom jaw (lower half circle) -->
+    <path class="jaw-bottom" d="M 185 150 L 132 150 A 53 53 0 1 0 238 150 Z" fill="url(#mascot-grad)"/>
+
+    <!-- Cute cheek blush -->
+    <ellipse cx="152" cy="144" rx="7" ry="4" fill="#FFBE92" opacity="0.6"/>
+
+    <!-- Expressive eye with blink -->
+    <g class="eye-blink">
+      <circle cx="174" cy="124" r="9" fill="#FFF8F0"/>
+      <circle cx="177" cy="124" r="4.8" fill="#101824"/>
+      <circle cx="179" cy="121.5" r="1.8" fill="#FFFFFF"/>
+    </g>
+
+    <!-- Little spiky dorsal fin -->
+    <path d="M 142 110 L 130 98 L 152 103 Z" fill="#FFAA66"/>
+    <path d="M 155 100 L 149 86 L 167 98 Z" fill="#FFAA66"/>
+  </g>
+
+  <!-- Incoming .ZIP file being chomped -->
+  <g class="zip-move">
+    <rect x="202" y="122" width="54" height="62" rx="7" fill="url(#zip-grad)" stroke="#0F4D40" stroke-width="2"/>
+    <!-- Folded corner -->
+    <path d="M 240 122 L 256 138 L 244 138 A 4 4 0 0 1 240 134 Z" fill="#A9F3DC"/>
+    <!-- Zipper strip -->
+    <rect x="224" y="122" width="6" height="32" fill="#0F4D40" opacity="0.75"/>
+    <rect x="225" y="126" width="2" height="3" fill="#A9F3DC"/>
+    <rect x="227" y="131" width="2" height="3" fill="#A9F3DC"/>
+    <rect x="225" y="136" width="2" height="3" fill="#A9F3DC"/>
+    <rect x="227" y="141" width="2" height="3" fill="#A9F3DC"/>
+    <rect x="225" y="146" width="2" height="3" fill="#A9F3DC"/>
+    <!-- Pull tab -->
+    <rect x="223" y="152" width="8" height="8" rx="2" fill="#F8FAFC" stroke="#0F4D40" stroke-width="1.5"/>
+    <!-- ZIP label -->
+    <text x="229" y="176" text-anchor="middle" class="zip-label">.ZIP</text>
+  </g>
+
+  <!-- Right-side title and description -->
+  <g transform="translate(382, 0)">
+    <!-- Honest v0.1 pill -->
+    <rect x="0" y="64" width="124" height="24" rx="12" fill="#2A2018" stroke="#E05A2B" stroke-width="1.2"/>
+    <text x="62" y="80" text-anchor="middle" class="pill-text">v0.1 · RUST CLI</text>
+
+    <text x="0" y="138" class="title">ZipEater</text>
+    <text x="0" y="170" class="subtitle">Safe Windows CLI ZIP &amp; ZIP64 extractor</text>
+    <text x="0" y="193" class="subtitle">Inspects every entry before extracting a single byte.</text>
+    <text x="0" y="224" class="credit">by NvxStrikes (NovaStrikes) · MIT Open Source</text>
+  </g>
+</svg>
