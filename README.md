@@ -12,7 +12,7 @@ ZipEater is built with safety first: it reads and validates **every** entry in a
 > - **Default mode** opens the source ZIP read-only and **never** modifies, truncates, or deletes it.
 > - **`--shrink` and `--shrink --huge` are EXPERIMENTAL.** Keep a backup copy of any important archive before using them.
 > - **`--shrink --huge`** uses NTFS sparse hole punching (`FSCTL_SET_ZERO_DATA`) in 4 MiB chunks for **Stored** entries only. **Huge Deflate files are NOT supported** (Deflate keeps the v0.3 whole-file path and needs full extracted space).
-> - **What has been tested for real:** Ctrl+C recovery on a multi-file archive (16 of 20 files resumed, hashes matched) and Ctrl+C on a **1000 MiB (~1 GB) Stored file** (stopped after 58 of 250 chunks, resumed, hash matched). **Real power loss, very large files (multi-GB / >4 GiB), and exFAT/FAT32 on real drives have NOT been tested yet.**
+> - **What has been tested for real:** Ctrl+C recovery on a multi-file archive (16 of 20 files resumed, hashes matched), a **1000 MiB (~1 GB) Stored file** (stopped after 58 of 250 chunks, resumed, hash matched), and a **5 GB Stored file** with `--shrink --huge` (stopped after 1077 of 1250 chunks, resumed, hash matched). **Real power loss, much larger files (like 50 GB+), and exFAT/FAT32 on real drives have NOT been tested yet.**
 
 ---
 
@@ -114,7 +114,7 @@ cargo run -- --resume path\to\archive.zip.zipeater.journal
 - **No encrypted ZIPs** (neither traditional ZipCrypto nor AES)
 - **`--shrink` and `--shrink --huge` are experimental** — keep a backup copy of important archives
 - **`--shrink --huge` is NTFS only and supports hole punching for Stored entries only** (huge Deflate files are NOT supported because `flate2`/`miniz_oxide` do not support serializing decoder state to disk)
-- **Not yet tested:** real power loss, very large files (multi-GB / >4 GiB), and exFAT/FAT32 on real drives
+- **Not yet tested:** real power loss, much larger files (like 50 GB+), and exFAT/FAT32 on real drives
 - **Single-file archives only** (multi-disk / split ZIPs are refused)
 - **UTF-8 entry filenames only**
 
