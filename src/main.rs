@@ -3,12 +3,27 @@
 //! Usage:
 //!   zipeater <input.zip> <output_dir>
 //!   zipeater --shrink <input.zip> <output_dir>
+//!   zipeater --shrink --huge <input.zip> <output_dir>
 //!   zipeater --resume <journal>
 
 use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+fn print_usage() {
+    eprintln!("Usage:");
+    eprintln!("  zipeater <input.zip> <output_dir>");
+    eprintln!("      Extract safely (read-only; never modifies the source ZIP).");
+    eprintln!("  zipeater --shrink <input.zip> <output_dir>");
+    eprintln!("      [EXPERIMENTAL] Extract and progressively truncate the source ZIP.");
+    eprintln!("  zipeater --shrink --huge <input.zip> <output_dir>");
+    eprintln!("      [EXPERIMENTAL] Shrink using NTFS hole punching (4 MiB chunks, Stored entries only).");
+    eprintln!("  zipeater --resume <journal>");
+    eprintln!("      [EXPERIMENTAL] Resume an interrupted --shrink or --shrink --huge run.");
+    eprintln!();
+    eprintln!("Warning: --shrink and --shrink --huge are EXPERIMENTAL. Keep a backup copy of important archives.");
+}
 
 fn prompt_yes() -> Result<bool, io::Error> {
     print!("Type YES (exact, uppercase) to continue: ");
@@ -20,10 +35,7 @@ fn prompt_yes() -> Result<bool, io::Error> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os();
-    let program = args
-        .next()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "zipeater".to_string());
+    let _ = args.next();
 
     let mut shrink_mode = false;
     let mut huge_mode = false;
@@ -37,15 +49,14 @@ fn main() -> ExitCode {
             huge_mode = true;
         } else if arg == "--resume" {
             let Some(jpath) = args.next() else {
-                eprintln!("--resume requires a <journal> path.");
-                eprintln!("Usage: {program} --resume <journal>");
+                eprintln!("Error: --resume requires a <journal> path.");
+                print_usage();
                 return ExitCode::from(2);
             };
             resume_journal = Some(PathBuf::from(jpath));
         } else if arg.to_string_lossy().starts_with('-') {
             eprintln!("Unknown flag: {}", arg.to_string_lossy());
-            eprintln!("Usage: {program} [--shrink [--huge]] <input.zip> <output_dir>");
-            eprintln!("       {program} --resume <journal>");
+            print_usage();
             return ExitCode::from(2);
         } else {
             positionals.push(PathBuf::from(arg));
@@ -54,17 +65,19 @@ fn main() -> ExitCode {
 
     if huge_mode && !shrink_mode {
         eprintln!("Error: --huge requires --shrink.");
+        print_usage();
         return ExitCode::from(2);
     }
 
     if shrink_mode && resume_journal.is_some() {
         eprintln!("Error: --shrink and --resume cannot be used together.");
+        print_usage();
         return ExitCode::from(2);
     }
 
     if let Some(journal_path) = resume_journal {
         if !positionals.is_empty() {
-            eprintln!("Usage: {program} --resume <journal>");
+            print_usage();
             return ExitCode::from(2);
         }
 
@@ -117,8 +130,7 @@ fn main() -> ExitCode {
         }
     } else {
         if positionals.len() != 2 {
-            eprintln!("Usage: {program} [--shrink] <input.zip> <output_dir>");
-            eprintln!("       {program} --resume <journal>");
+            print_usage();
             return ExitCode::from(2);
         }
 
