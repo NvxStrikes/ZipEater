@@ -34,8 +34,15 @@ fn prompt_yes() -> Result<bool, io::Error> {
 }
 
 fn main() -> ExitCode {
-    let mut args = env::args_os();
-    let _ = args.next();
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_none() {
+        print_usage();
+        eprintln!();
+        eprintln!("This is a command line tool, run it from PowerShell. Press Enter to close.");
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        return ExitCode::from(2);
+    }
 
     let mut shrink_mode = false;
     let mut huge_mode = false;
