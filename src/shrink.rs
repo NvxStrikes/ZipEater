@@ -23,6 +23,7 @@ use crate::entry::{ArchiveInfo, CompressionMethod, ZipEntry};
 use crate::error::{ExtractorError, Result};
 use crate::extract;
 use crate::journal::{self, JournalWriter};
+use crate::progress::{ProgressEvent, RunHooks, RunPhase};
 use crate::sparse;
 use crate::validate::{self, ValidatedEntry};
 
@@ -236,18 +237,147 @@ pub fn open_exclusive(zip_path: &Path) -> io::Result<File> {
     opts.open(zip_path)
 }
 
+/// Recommendation from checking whether `--huge` mode should be used automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoHugeDecision {
+    /// Normal `--shrink` already fits (or no Stored entry / not NTFS / huge also doesn't fit).
+    Normal,
+    /// Normal `--shrink` does NOT fit, but `--shrink --huge` DOES fit on NTFS for Stored entries.
+    UseHuge {
+        normal_required_bytes: u64,
+        huge_required_bytes: u64,
+        available_bytes: u64,
+        reason: String,
+    },
+    /// Neither normal `--shrink` nor `--shrink --huge` fits in available free space.
+    InsufficientSpace {
+        normal_required_bytes: u64,
+        huge_required_bytes: Option<u64>,
+        available_bytes: u64,
+        reason: String,
+    },
+}
+
+/// Decide whether `--huge` should be picked automatically for a shrink run.
+///
+/// Picks `UseHuge` **only** when:
+/// 1. At least one non-directory `Stored` entry exists,
+/// 2. The archive is on NTFS with `FILE_SUPPORTS_SPARSE_FILES` (`ntfs_sparse_ok`),
+/// 3. Normal shrink does **not** fit in `available_bytes`, AND
+/// 4. Huge (hole-punched) shrink **does** fit in `available_bytes`.
+pub fn recommend_auto_huge(
+    original_zip_len: u64,
+    entries_desc: &[&ZipEntry],
+    journal_raw_bytes: u64,
+    same_volume: bool,
+    output_cluster_size: u64,
+    journal_cluster_size: u64,
+    output_available_bytes: u64,
+    ntfs_sparse_ok: bool,
+) -> Result<AutoHugeDecision> {
+    let normal_plan = calculate_shrink_space_with_punching(
+        original_zip_len,
+        entries_desc,
+        journal_raw_bytes,
+        same_volume,
+        output_cluster_size,
+        journal_cluster_size,
+        false,
+    )?;
+
+    if output_available_bytes >= normal_plan.required_output_bytes {
+        return Ok(AutoHugeDecision::Normal);
+    }
+
+    let has_stored = entries_desc
+        .iter()
+        .any(|e| !e.is_dir && e.method == CompressionMethod::Stored);
+    if !same_volume || !ntfs_sparse_ok || !has_stored {
+        let reason = if !has_stored {
+            "Archive has no Stored entries (Deflate entries cannot be hole-punched)."
+        } else if !same_volume {
+            "ZIP and output folder are on different volumes, so hole punching cannot free space for extraction."
+        } else {
+            "ZIP volume is not NTFS with sparse file support."
+        }
+        .to_string();
+        return Ok(AutoHugeDecision::InsufficientSpace {
+            normal_required_bytes: normal_plan.required_output_bytes,
+            huge_required_bytes: None,
+            available_bytes: output_available_bytes,
+            reason,
+        });
+    }
+
+    let huge_plan = calculate_shrink_space_with_punching(
+        original_zip_len,
+        entries_desc,
+        journal_raw_bytes,
+        same_volume,
+        output_cluster_size,
+        journal_cluster_size,
+        true,
+    )?;
+
+    if output_available_bytes >= huge_plan.required_output_bytes {
+        Ok(AutoHugeDecision::UseHuge {
+            normal_required_bytes: normal_plan.required_output_bytes,
+            huge_required_bytes: huge_plan.required_output_bytes,
+            available_bytes: output_available_bytes,
+            reason: format!(
+                "Normal shrink needs {} bytes, but only {} bytes are free. Hole punching on NTFS reduces peak space to {} bytes for Stored entries.",
+                normal_plan.required_output_bytes,
+                output_available_bytes,
+                huge_plan.required_output_bytes
+            ),
+        })
+    } else {
+        Ok(AutoHugeDecision::InsufficientSpace {
+            normal_required_bytes: normal_plan.required_output_bytes,
+            huge_required_bytes: Some(huge_plan.required_output_bytes),
+            available_bytes: output_available_bytes,
+            reason: format!(
+                "Not enough free space: normal shrink needs {} bytes, huge mode needs {} bytes, only {} bytes are free.",
+                normal_plan.required_output_bytes,
+                huge_plan.required_output_bytes,
+                output_available_bytes
+            ),
+        })
+    }
+}
+
 /// Public entry point for `--shrink` mode.
 ///
 /// Caller must have already confirmed the user typed exact `YES`.
 pub fn shrink_zip(zip_path: &Path, output_dir: &Path) -> Result<ShrinkSummary> {
-    shrink_zip_internal(zip_path, output_dir, None, false)
+    let mut hooks = RunHooks::none();
+    shrink_zip_internal(zip_path, output_dir, None, false, &mut hooks)
+}
+
+/// Public entry point for `--shrink` mode with progress and safe-stop hooks.
+pub fn shrink_zip_with_hooks(
+    zip_path: &Path,
+    output_dir: &Path,
+    hooks: &mut RunHooks<'_>,
+) -> Result<ShrinkSummary> {
+    shrink_zip_internal(zip_path, output_dir, None, false, hooks)
 }
 
 /// Public entry point for `--shrink --huge` mode (NTFS hole punching for Stored entries).
 ///
 /// Caller must have already confirmed the user typed exact `YES`.
 pub fn shrink_zip_huge(zip_path: &Path, output_dir: &Path) -> Result<ShrinkSummary> {
-    shrink_zip_internal(zip_path, output_dir, None, true)
+    let mut hooks = RunHooks::none();
+    shrink_zip_internal(zip_path, output_dir, None, true, &mut hooks)
+}
+
+/// Public entry point for `--shrink --huge` mode with progress and safe-stop hooks.
+pub fn shrink_zip_huge_with_hooks(
+    zip_path: &Path,
+    output_dir: &Path,
+    hooks: &mut RunHooks<'_>,
+) -> Result<ShrinkSummary> {
+    shrink_zip_internal(zip_path, output_dir, None, true, hooks)
 }
 
 /// Check if `<zip>.zipeater.journal` already exists BEFORE trying to parse the ZIP.
@@ -312,7 +442,18 @@ pub fn shrink_zip_with_free_space_override(
     output_dir: &Path,
     free_space_override: Option<(bool, u64, u64, u64, u64)>,
 ) -> Result<ShrinkSummary> {
-    shrink_zip_internal(zip_path, output_dir, free_space_override, false)
+    let mut hooks = RunHooks::none();
+    shrink_zip_internal(zip_path, output_dir, free_space_override, false, &mut hooks)
+}
+
+/// Internal entry point for `--shrink` with hooks and injectable free space for tests.
+pub fn shrink_zip_with_hooks_and_override(
+    zip_path: &Path,
+    output_dir: &Path,
+    free_space_override: Option<(bool, u64, u64, u64, u64)>,
+    hooks: &mut RunHooks<'_>,
+) -> Result<ShrinkSummary> {
+    shrink_zip_internal(zip_path, output_dir, free_space_override, false, hooks)
 }
 
 /// Internal entry point for `--shrink --huge` with injectable free space for tests.
@@ -321,7 +462,18 @@ pub fn shrink_zip_huge_with_free_space_override(
     output_dir: &Path,
     free_space_override: Option<(bool, u64, u64, u64, u64)>,
 ) -> Result<ShrinkSummary> {
-    shrink_zip_internal(zip_path, output_dir, free_space_override, true)
+    let mut hooks = RunHooks::none();
+    shrink_zip_internal(zip_path, output_dir, free_space_override, true, &mut hooks)
+}
+
+/// Internal entry point for `--shrink --huge` with hooks and injectable free space for tests.
+pub fn shrink_zip_huge_with_hooks_and_override(
+    zip_path: &Path,
+    output_dir: &Path,
+    free_space_override: Option<(bool, u64, u64, u64, u64)>,
+    hooks: &mut RunHooks<'_>,
+) -> Result<ShrinkSummary> {
+    shrink_zip_internal(zip_path, output_dir, free_space_override, true, hooks)
 }
 
 fn shrink_zip_internal(
@@ -329,7 +481,12 @@ fn shrink_zip_internal(
     output_dir: &Path,
     free_space_override: Option<(bool, u64, u64, u64, u64)>,
     punch_stored: bool,
+    hooks: &mut RunHooks<'_>,
 ) -> Result<ShrinkSummary> {
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Scanning,
+    });
+
     // 0. Check for an existing journal BEFORE trying to parse the ZIP.
     check_existing_journal_before_parse(zip_path)?;
 
@@ -345,6 +502,9 @@ fn shrink_zip_internal(
     let archive_info = crate::reader::read_archive_info(&mut archive_file)?;
 
     // 3. Ensure output directory exists and run ALL v0.1 validation checks first.
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Validating,
+    });
     if !output_dir.exists() {
         fs::create_dir_all(output_dir)?;
     }
@@ -419,11 +579,31 @@ fn shrink_zip_internal(
 
     // 5b. Before ANY hole punching, verify every Stored entry's CRC32 directly from the ZIP.
     if punch_stored {
+        hooks.emit(ProgressEvent::PhaseChanged {
+            phase: RunPhase::PreVerifyingCrc,
+        });
         for item in &ordered {
             if !item.entry.is_dir && item.entry.method == CompressionMethod::Stored {
-                extract::verify_stored_entry_crc_in_zip(&mut archive_file, item.entry)?;
+                if hooks.is_stopped() {
+                    hooks.emit(ProgressEvent::PhaseChanged {
+                        phase: RunPhase::Stopped,
+                    });
+                    return Err(ExtractorError::Cancelled);
+                }
+                extract::verify_stored_entry_crc_in_zip_with_hooks(
+                    &mut archive_file,
+                    item.entry,
+                    hooks,
+                )?;
             }
         }
+    }
+
+    if hooks.is_stopped() {
+        hooks.emit(ProgressEvent::PhaseChanged {
+            phase: RunPhase::Stopped,
+        });
+        return Err(ExtractorError::Cancelled);
     }
 
     // 6. Create and sync the journal next to the ZIP BEFORE touching the ZIP file.
@@ -437,6 +617,7 @@ fn shrink_zip_internal(
         &ordered,
         &mut journal_writer,
         punch_stored,
+        hooks,
     )
 }
 
@@ -446,7 +627,14 @@ fn run_shrink_loop(
     ordered: &[&ValidatedEntry<'_>],
     journal_writer: &mut JournalWriter,
     punch_stored: bool,
+    hooks: &mut RunHooks<'_>,
 ) -> Result<ShrinkSummary> {
+    let total = ordered.len();
+    let total_bytes_total: u64 = ordered
+        .iter()
+        .filter(|e| !e.entry.is_dir)
+        .map(|e| e.entry.uncompressed_size)
+        .sum();
     let mut files_extracted = 0usize;
     let mut dirs_created = 0usize;
     let mut bytes_written = 0u64;
@@ -465,8 +653,39 @@ fn run_shrink_loop(
         }
     };
 
-    for item in ordered {
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Extracting,
+    });
+
+    for (pos, item) in ordered.iter().enumerate() {
+        // Safe stop point between entries.
+        if hooks.is_stopped() {
+            hooks.emit(ProgressEvent::PhaseChanged {
+                phase: RunPhase::Stopped,
+            });
+            return Err(wrap_err(
+                ExtractorError::Cancelled,
+                any_truncated,
+                current_zip_len,
+                journal_writer.path(),
+            ));
+        }
+
         let entry = item.entry;
+        let method = match entry.method {
+            CompressionMethod::Stored => "stored",
+            CompressionMethod::Deflate => "deflate",
+            CompressionMethod::Unsupported(_) => "unsupported",
+        }
+        .to_string();
+
+        hooks.emit(ProgressEvent::EntryStarted {
+            index: pos + 1,
+            total,
+            name: entry.name.clone(),
+            size: entry.uncompressed_size,
+            method,
+        });
 
         // Extract and finalize with MOVEFILE_WRITE_THROUGH (never overwriting).
         // On any error, return immediately without truncating the ZIP further.
@@ -485,14 +704,26 @@ fn run_shrink_loop(
             0
         } else {
             let res = if punch_stored && entry.method == CompressionMethod::Stored {
-                extract::extract_stored_chunked_with_punching(
+                extract::extract_stored_chunked_with_punching_and_hooks(
                     archive_file,
                     item,
                     journal_writer,
                     None,
+                    bytes_written,
+                    total_bytes_total,
+                    current_zip_len,
+                    hooks,
                 )
             } else {
-                extract::extract_single_file_with_options(archive_file, item, true)
+                extract::extract_single_file_with_options_and_hooks(
+                    archive_file,
+                    item,
+                    true,
+                    bytes_written,
+                    total_bytes_total,
+                    current_zip_len,
+                    hooks,
+                )
             };
             let n = match res {
                 Ok(n) => n,
@@ -519,16 +750,14 @@ fn run_shrink_loop(
             n
         };
 
-        // Record extraction completion and sync before truncating the ZIP.
-        if let Err(err) = journal_writer.record_extracted(entry.index, entry.header_offset, written)
-        {
-            return Err(wrap_err(
-                err,
-                any_truncated,
-                current_zip_len,
-                journal_writer.path(),
-            ));
-        }
+        // CRITICAL: Never check `stop_flag` between finalize -> record_extracted -> set_len -> record_truncated!
+        journal_writer
+            .record_extracted(entry.index, entry.header_offset, written)
+            .map_err(|err| wrap_err(err, any_truncated, current_zip_len, journal_writer.path()))?;
+
+        hooks.emit(ProgressEvent::PhaseChanged {
+            phase: RunPhase::Truncating,
+        });
 
         // Truncate the ZIP strictly down to this entry's header_offset and sync.
         if let Err(err) = archive_file.set_len(entry.header_offset) {
@@ -559,7 +788,18 @@ fn run_shrink_loop(
                 journal_writer.path(),
             ));
         }
+
+        hooks.emit(ProgressEvent::EntryCompleted {
+            index: pos + 1,
+            total,
+            name: entry.name.clone(),
+            zip_len_remaining: current_zip_len,
+        });
     }
+
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Done,
+    });
 
     Ok(ShrinkSummary {
         files_extracted,

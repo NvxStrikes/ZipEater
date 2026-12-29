@@ -21,6 +21,7 @@ use crate::crc::Crc32;
 use crate::entry::{CompressionMethod, ZipEntry};
 use crate::error::{ExtractorError, Result};
 use crate::journal::JournalWriter;
+use crate::progress::{ProgressEvent, RunHooks, RunPhase};
 use crate::sparse;
 use crate::validate::ValidatedEntry;
 
@@ -71,27 +72,93 @@ pub fn extract_entries<R: Read + Seek>(
     reader: &mut R,
     entries: &[ValidatedEntry<'_>],
 ) -> Result<ExtractSummary> {
+    let mut hooks = RunHooks::none();
+    extract_entries_with_hooks(reader, entries, &mut hooks)
+}
+
+/// Extract all pre-validated entries with optional progress and safe-stop hooks.
+pub fn extract_entries_with_hooks<R: Read + Seek>(
+    reader: &mut R,
+    entries: &[ValidatedEntry<'_>],
+    hooks: &mut RunHooks<'_>,
+) -> Result<ExtractSummary> {
+    let total = entries.len();
+    let total_bytes_total: u64 = entries
+        .iter()
+        .filter(|e| !e.entry.is_dir)
+        .map(|e| e.entry.uncompressed_size)
+        .sum();
     let mut files_extracted = 0usize;
     let mut dirs_created = 0usize;
     let mut bytes_written = 0u64;
 
-    for item in entries {
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Extracting,
+    });
+
+    for (pos, item) in entries.iter().enumerate() {
+        if hooks.is_stopped() {
+            hooks.emit(ProgressEvent::PhaseChanged {
+                phase: RunPhase::Stopped,
+            });
+            return Err(ExtractorError::Cancelled);
+        }
+
+        let method = match item.entry.method {
+            CompressionMethod::Stored => "stored",
+            CompressionMethod::Deflate => "deflate",
+            CompressionMethod::Unsupported(_) => "unsupported",
+        }
+        .to_string();
+
+        hooks.emit(ProgressEvent::EntryStarted {
+            index: pos + 1,
+            total,
+            name: item.entry.name.clone(),
+            size: item.entry.uncompressed_size,
+            method,
+        });
+
         if item.entry.is_dir {
             if !item.target_path.exists() {
                 fs::create_dir_all(&item.target_path)?;
                 dirs_created += 1;
             }
+            hooks.emit(ProgressEvent::EntryCompleted {
+                index: pos + 1,
+                total,
+                name: item.entry.name.clone(),
+                zip_len_remaining: 0,
+            });
             continue;
         }
 
-        let written = extract_single_file_with_options(reader, item, false)?;
+        let written = extract_single_file_with_options_and_hooks(
+            reader,
+            item,
+            false,
+            bytes_written,
+            total_bytes_total,
+            0,
+            hooks,
+        )?;
         files_extracted += 1;
         bytes_written = bytes_written.checked_add(written).ok_or_else(|| {
             ExtractorError::IntegerOverflow {
                 context: "total extracted bytes".to_string(),
             }
         })?;
+        hooks.emit(ProgressEvent::EntryCompleted {
+            index: pos + 1,
+            total,
+            name: item.entry.name.clone(),
+            zip_len_remaining: 0,
+        });
     }
+
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Done,
+    });
 
     Ok(ExtractSummary {
         files_extracted,
@@ -100,17 +167,31 @@ pub fn extract_entries<R: Read + Seek>(
     })
 }
 
+/// Same as [`extract_single_file_with_options_and_hooks`] documentation:
 /// Stream one file entry to a temp file, verify CRC32 + size, flush, and commit safely.
 ///
 /// When `write_through` is true (used by `--shrink`), Windows `MoveFileExW` also
 /// passes `MOVEFILE_WRITE_THROUGH` so the rename metadata is flushed before returning.
-pub(crate) fn extract_single_file_with_options<R: Read + Seek>(
+///
+/// `stop_flag` is checked ONLY while streaming, BEFORE finalization. If stopped,
+/// `TempFileGuard` deletes the partial temp file cleanly and returns `Cancelled`.
+/// Once `commit_without_overwrite` is called, stop is NOT checked until the caller
+/// finishes its journal/truncation sequence.
+pub(crate) fn extract_single_file_with_options_and_hooks<R: Read + Seek>(
     reader: &mut R,
     item: &ValidatedEntry<'_>,
     write_through: bool,
+    total_bytes_before: u64,
+    total_bytes_total: u64,
+    zip_len_remaining: u64,
+    hooks: &mut RunHooks<'_>,
 ) -> Result<u64> {
     let entry = item.entry;
     let target = &item.target_path;
+
+    if hooks.is_stopped() {
+        return Err(ExtractorError::Cancelled);
+    }
 
     // Make sure the parent folder exists before creating our temp file.
     let parent = target.parent().ok_or_else(|| ExtractorError::UnsafePath {
@@ -134,12 +215,28 @@ pub(crate) fn extract_single_file_with_options<R: Read + Seek>(
     let limited = reader.take(entry.compressed_size);
 
     let (actual_crc, actual_size) = match entry.method {
-        CompressionMethod::Stored => {
-            stream_and_hash(limited, &mut temp_file, &entry.name, entry.uncompressed_size)?
-        }
+        CompressionMethod::Stored => stream_and_hash(
+            limited,
+            &mut temp_file,
+            &entry.name,
+            entry.uncompressed_size,
+            total_bytes_before,
+            total_bytes_total,
+            zip_len_remaining,
+            hooks,
+        )?,
         CompressionMethod::Deflate => {
             let decoder = DeflateDecoder::new(limited);
-            stream_and_hash(decoder, &mut temp_file, &entry.name, entry.uncompressed_size)?
+            stream_and_hash(
+                decoder,
+                &mut temp_file,
+                &entry.name,
+                entry.uncompressed_size,
+                total_bytes_before,
+                total_bytes_total,
+                zip_len_remaining,
+                hooks,
+            )?
         }
         CompressionMethod::Unsupported(method) => {
             return Err(ExtractorError::UnsupportedMethod {
@@ -165,6 +262,11 @@ pub(crate) fn extract_single_file_with_options<R: Read + Seek>(
         });
     }
 
+    // Last safe moment to cancel before finalization (TempFileGuard cleans up `.tmp`).
+    if hooks.is_stopped() {
+        return Err(ExtractorError::Cancelled);
+    }
+
     // Flush buffered bytes and ask the OS to persist data before closing the file.
     temp_file.flush()?;
     temp_file.sync_all()?;
@@ -178,17 +280,26 @@ pub(crate) fn extract_single_file_with_options<R: Read + Seek>(
 }
 
 /// Copy bytes from `source` to `dest` in 64 KiB chunks while computing CRC32.
+#[allow(clippy::too_many_arguments)]
 fn stream_and_hash<R: Read, W: Write>(
     mut source: R,
     dest: &mut W,
     entry_name: &str,
     expected_size: u64,
+    total_bytes_before: u64,
+    total_bytes_total: u64,
+    zip_len_remaining: u64,
+    hooks: &mut RunHooks<'_>,
 ) -> Result<(u32, u64)> {
     let mut buffer = vec![0u8; STREAM_BUFFER_SIZE];
     let mut hasher = Crc32::new();
     let mut total_written = 0u64;
 
     loop {
+        if hooks.is_stopped() {
+            return Err(ExtractorError::Cancelled);
+        }
+
         let bytes_read = source.read(&mut buffer).map_err(|err| {
             ExtractorError::InvalidArchive(format!(
                 "Failed while reading/decompressing '{entry_name}': {err}"
@@ -216,6 +327,15 @@ fn stream_and_hash<R: Read, W: Write>(
 
         hasher.update(chunk);
         dest.write_all(chunk)?;
+
+        hooks.emit(ProgressEvent::ChunkProgress {
+            entry_name: entry_name.to_string(),
+            bytes_done: total_written,
+            bytes_total: expected_size,
+            total_bytes_done: total_bytes_before.saturating_add(total_written),
+            total_bytes_total,
+            zip_len_remaining,
+        });
     }
 
     Ok((hasher.finalize(), total_written))
@@ -284,10 +404,11 @@ pub(crate) struct ChunkResumeState {
 }
 
 /// Stream a Stored entry directly from the ZIP and verify its exact size and CRC32
-/// BEFORE any hole punching begins.
-pub(crate) fn verify_stored_entry_crc_in_zip<R: Read + Seek>(
+/// BEFORE any hole punching begins, with cooperative stop and progress reporting.
+pub(crate) fn verify_stored_entry_crc_in_zip_with_hooks<R: Read + Seek>(
     reader: &mut R,
     entry: &ZipEntry,
+    hooks: &mut RunHooks<'_>,
 ) -> Result<()> {
     if entry.method != CompressionMethod::Stored || entry.is_dir {
         return Ok(());
@@ -307,6 +428,10 @@ pub(crate) fn verify_stored_entry_crc_in_zip<R: Read + Seek>(
     let mut total = 0u64;
 
     loop {
+        if hooks.is_stopped() {
+            return Err(ExtractorError::Cancelled);
+        }
+
         let n = limited.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -346,13 +471,18 @@ pub(crate) fn verify_stored_entry_crc_in_zip<R: Read + Seek>(
 /// 4. ONLY THEN punch `[aligned_start, aligned_end)` in the ZIP using `FSCTL_SET_ZERO_DATA` + `sync_all()`.
 /// 5. Append `chunk_punched` to the journal (`flush()` + `sync_all()`).
 ///
-/// IMPORTANT: Unlike regular extraction, the partial file is NEVER auto-deleted on error,
-/// because earlier bytes may have already been punched out of the ZIP.
-pub(crate) fn extract_stored_chunked_with_punching(
+/// Once punching has started, `stop_flag` is checked ONLY AFTER a full checkpoint,
+/// and the partial file is NEVER auto-deleted on error or stop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_stored_chunked_with_punching_and_hooks(
     archive_file: &mut File,
     item: &ValidatedEntry<'_>,
     journal_writer: &mut JournalWriter,
     resume: Option<&ChunkResumeState>,
+    total_bytes_before: u64,
+    total_bytes_total: u64,
+    zip_len_remaining: u64,
+    hooks: &mut RunHooks<'_>,
 ) -> Result<u64> {
     let entry = item.entry;
     let target = &item.target_path;
@@ -478,12 +608,33 @@ pub(crate) fn extract_stored_chunked_with_punching(
         let safe_punch_start = sparse::align_up_sparse(entry.data_offset.max(punched_up_to));
         let safe_punch_end = sparse::align_down_sparse(entry.data_offset + bytes_written);
         if safe_punch_end > safe_punch_start {
+            hooks.emit(ProgressEvent::PhaseChanged {
+                phase: RunPhase::Punching,
+            });
             sparse::punch_hole(archive_file, safe_punch_start, safe_punch_end)?;
             archive_file.sync_all()?;
             punched_up_to = safe_punch_end;
 
             // Step 5: Record punch progress.
             journal_writer.record_chunk_punched(entry.index, punched_up_to)?;
+        }
+
+        hooks.emit(ProgressEvent::ChunkProgress {
+            entry_name: entry.name.clone(),
+            bytes_done: bytes_written,
+            bytes_total: entry.uncompressed_size,
+            total_bytes_done: total_bytes_before.saturating_add(bytes_written),
+            total_bytes_total,
+            zip_len_remaining,
+        });
+
+        // Safe stop point ONLY after full checkpoint + punch + journal sync.
+        // Never deletes the partial file; `--resume` picks up on the next chunk.
+        if bytes_written < entry.uncompressed_size && hooks.is_stopped() {
+            hooks.emit(ProgressEvent::PhaseChanged {
+                phase: RunPhase::Stopped,
+            });
+            return Err(ExtractorError::Cancelled);
         }
     }
 

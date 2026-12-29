@@ -20,10 +20,11 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use crate::entry::{ArchiveInfo, ZipEntry};
+use crate::entry::{ArchiveInfo, CompressionMethod, ZipEntry};
 use crate::error::{ExtractorError, Result};
 use crate::extract::{self, ChunkResumeState};
 use crate::journal::{self, JournalRecord, JournalWriter, JOURNAL_VERSION};
+use crate::progress::{ProgressEvent, RunHooks, RunPhase};
 use crate::reader;
 use crate::shrink::{self, ShrinkSummary};
 use crate::validate::{self, ValidatedEntry};
@@ -71,7 +72,16 @@ pub fn inspect_resume(journal_path: &Path) -> Result<ResumePreview> {
 ///
 /// Caller must have already confirmed the user typed exact `YES`.
 pub fn resume_zip(journal_path: &Path) -> Result<ShrinkSummary> {
-    resume_zip_with_free_space_override(journal_path, None)
+    let mut hooks = RunHooks::none();
+    resume_zip_internal(journal_path, None, &mut hooks)
+}
+
+/// Resume an interrupted `--shrink` run with progress and safe-stop hooks.
+pub fn resume_zip_with_hooks(
+    journal_path: &Path,
+    hooks: &mut RunHooks<'_>,
+) -> Result<ShrinkSummary> {
+    resume_zip_internal(journal_path, None, hooks)
 }
 
 /// Internal entry point allowing tests to inject simulated free space.
@@ -79,6 +89,18 @@ pub fn resume_zip_with_free_space_override(
     journal_path: &Path,
     free_space_override: Option<(bool, u64, u64, u64, u64)>,
 ) -> Result<ShrinkSummary> {
+    let mut hooks = RunHooks::none();
+    resume_zip_internal(journal_path, free_space_override, &mut hooks)
+}
+
+fn resume_zip_internal(
+    journal_path: &Path,
+    free_space_override: Option<(bool, u64, u64, u64, u64)>,
+    hooks: &mut RunHooks<'_>,
+) -> Result<ShrinkSummary> {
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Resuming,
+    });
     let zip_path = journal::zip_path_from_journal_path(journal_path)?;
     let parsed = journal::read_journal_with_offset(journal_path)?;
     let state =
@@ -196,6 +218,13 @@ pub fn resume_zip_with_free_space_override(
         });
     }
 
+    if hooks.is_stopped() {
+        hooks.emit(ProgressEvent::PhaseChanged {
+            phase: RunPhase::Stopped,
+        });
+        return Err(ExtractorError::Cancelled);
+    }
+
     // Open the journal exclusively and truncate any half-written trailing line BEFORE appending.
     let mut journal_writer = JournalWriter::open_for_append(journal_path, state.valid_prefix_len)?;
 
@@ -205,6 +234,7 @@ pub fn resume_zip_with_free_space_override(
         &state,
         actual_zip_len,
         &mut journal_writer,
+        hooks,
     )
 }
 
@@ -485,7 +515,14 @@ fn run_resume_loop(
     state: &ResumeState,
     initial_zip_len: u64,
     journal_writer: &mut JournalWriter,
+    hooks: &mut RunHooks<'_>,
 ) -> Result<ShrinkSummary> {
+    let total = ordered.len();
+    let total_bytes_total: u64 = ordered[state.num_extracted..]
+        .iter()
+        .filter(|e| !e.entry.is_dir)
+        .map(|e| e.entry.uncompressed_size)
+        .sum();
     let mut files_extracted = 0usize;
     let mut dirs_created = 0usize;
     let mut bytes_written = 0u64;
@@ -541,8 +578,39 @@ fn run_resume_loop(
     }
 
     // Process remaining unlogged entries from highest `header_offset` to lowest.
-    for item in &ordered[state.num_extracted..] {
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Extracting,
+    });
+
+    for (rel_pos, item) in ordered[state.num_extracted..].iter().enumerate() {
+        if hooks.is_stopped() {
+            hooks.emit(ProgressEvent::PhaseChanged {
+                phase: RunPhase::Stopped,
+            });
+            return Err(wrap_err(
+                ExtractorError::Cancelled,
+                any_truncated,
+                current_zip_len,
+                journal_writer.path(),
+            ));
+        }
+
         let entry = item.entry;
+        let display_idx = state.num_extracted + rel_pos + 1;
+        let method = match entry.method {
+            CompressionMethod::Stored => "stored",
+            CompressionMethod::Deflate => "deflate",
+            CompressionMethod::Unsupported(_) => "unsupported",
+        }
+        .to_string();
+
+        hooks.emit(ProgressEvent::EntryStarted {
+            index: display_idx,
+            total,
+            name: entry.name.clone(),
+            size: entry.uncompressed_size,
+            method,
+        });
 
         let written = if entry.is_dir {
             match item.target_path.symlink_metadata() {
@@ -607,11 +675,15 @@ fn run_resume_loop(
                     .map(|p| p.join(&cp.temp_file_name).exists())
                     .unwrap_or(false);
                 if partial_exists {
-                    extract::extract_stored_chunked_with_punching(
+                    extract::extract_stored_chunked_with_punching_and_hooks(
                         archive_file,
                         item,
                         journal_writer,
                         Some(cp),
+                        bytes_written,
+                        total_bytes_total,
+                        current_zip_len,
+                        hooks,
                     )
                 } else {
                     // Partial file is gone — before giving up, check whether the final file
@@ -622,7 +694,15 @@ fn run_resume_loop(
                     )))
                 }
             } else {
-                extract::extract_single_file_with_options(archive_file, item, true)
+                extract::extract_single_file_with_options_and_hooks(
+                    archive_file,
+                    item,
+                    true,
+                    bytes_written,
+                    total_bytes_total,
+                    current_zip_len,
+                    hooks,
+                )
             };
 
             let n = match res {
@@ -656,6 +736,10 @@ fn run_resume_loop(
                 wrap_err(err, any_truncated, current_zip_len, journal_writer.path())
             })?;
 
+        hooks.emit(ProgressEvent::PhaseChanged {
+            phase: RunPhase::Truncating,
+        });
+
         archive_file.set_len(entry.header_offset).map_err(|err| {
             wrap_err(
                 ExtractorError::Io(err),
@@ -680,7 +764,18 @@ fn run_resume_loop(
             .map_err(|err| {
                 wrap_err(err, any_truncated, current_zip_len, journal_writer.path())
             })?;
+
+        hooks.emit(ProgressEvent::EntryCompleted {
+            index: display_idx,
+            total,
+            name: entry.name.clone(),
+            zip_len_remaining: current_zip_len,
+        });
     }
+
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Done,
+    });
 
     Ok(ShrinkSummary {
         files_extracted,

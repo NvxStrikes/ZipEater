@@ -16,6 +16,7 @@ pub mod entry;
 pub mod error;
 pub mod extract;
 pub mod journal;
+pub mod progress;
 pub mod reader;
 pub mod resume;
 pub mod shrink;
@@ -27,11 +28,28 @@ use std::path::Path;
 
 use error::Result;
 use extract::ExtractSummary;
-pub use resume::{inspect_resume, resume_zip, ResumePreview};
-pub use shrink::{shrink_zip, shrink_zip_huge, ShrinkSummary};
+pub use progress::{ProgressEvent, RunHooks, RunPhase};
+pub use resume::{inspect_resume, resume_zip, resume_zip_with_hooks, ResumePreview};
+pub use shrink::{
+    recommend_auto_huge, shrink_zip, shrink_zip_huge, shrink_zip_huge_with_hooks,
+    shrink_zip_with_hooks, AutoHugeDecision, ShrinkSummary,
+};
 
 /// Open `zip_path` read-only, inspect and validate every entry, then extract into `output_dir`.
 pub fn extract_zip(zip_path: &Path, output_dir: &Path) -> Result<ExtractSummary> {
+    let mut hooks = RunHooks::none();
+    extract_zip_with_hooks(zip_path, output_dir, &mut hooks)
+}
+
+/// Same as [`extract_zip`] with optional progress reporting and cooperative safe stop.
+pub fn extract_zip_with_hooks(
+    zip_path: &Path,
+    output_dir: &Path,
+    hooks: &mut RunHooks<'_>,
+) -> Result<ExtractSummary> {
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Scanning,
+    });
     // Strictly read-only handle — we never write to, rename, or delete the source archive.
     let mut archive_file = File::open(zip_path)?;
 
@@ -39,6 +57,9 @@ pub fn extract_zip(zip_path: &Path, output_dir: &Path) -> Result<ExtractSummary>
     let archive_info = reader::read_archive_info(&mut archive_file)?;
 
     // Ensure the output folder exists so we can validate paths cleanly against it.
+    hooks.emit(ProgressEvent::PhaseChanged {
+        phase: RunPhase::Validating,
+    });
     if !output_dir.exists() {
         fs::create_dir_all(output_dir)?;
     }
@@ -48,5 +69,5 @@ pub fn extract_zip(zip_path: &Path, output_dir: &Path) -> Result<ExtractSummary>
     let validated = validate::validate_archive(&archive_info, &canonical_output)?;
 
     // Step 3: Stream each file to a temp file, verify CRC32, flush, and commit without overwriting.
-    extract::extract_entries(&mut archive_file, &validated)
+    extract::extract_entries_with_hooks(&mut archive_file, &validated, hooks)
 }

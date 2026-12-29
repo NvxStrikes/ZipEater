@@ -73,6 +73,8 @@ pub enum ExtractorError {
     },
     /// Resume refused because the ZIP, journal, or existing files do not match.
     ResumeMismatch(String),
+    /// Operation was stopped safely via cooperative cancellation (`stop_flag`).
+    Cancelled,
 }
 
 impl fmt::Display for ExtractorError {
@@ -165,6 +167,7 @@ impl fmt::Display for ExtractorError {
                 journal_path.display()
             ),
             ExtractorError::ResumeMismatch(msg) => write!(f, "Cannot resume: {msg}"),
+            ExtractorError::Cancelled => write!(f, "Operation stopped safely at user request"),
         }
     }
 }
