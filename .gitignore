@@ -10,3 +10,6 @@ target/
 # Environment variables / secrets
 .env
 .env.*
+
+# Local GUI logs
+tauri_log.txt

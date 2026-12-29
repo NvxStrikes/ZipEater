@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZipEater</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <!-- Top centered brand pill (shared across all screens) -->
+    <header class="brand-wrap">
+      <div class="brand-pill" aria-label="ZipEater">
+        <svg class="brand-mark" viewBox="0 0 24 20" width="20" height="16" aria-hidden="true">
+          <rect x="0" y="1" width="22" height="4" rx="2" fill="#5CECB5" />
+          <rect x="0" y="8" width="15" height="4" rx="2" fill="#3CE6A7" />
+          <rect x="0" y="15" width="9" height="4" rx="2" fill="#2DD4BF" />
+        </svg>
+        <span class="brand-name">ZipEater</span>
+      </div>
+    </header>
+
+    <!-- Screen 1: Pick files -->
+    <section id="screen-pick" class="screen active" aria-label="Pick files">
+      <h1 class="headline">
+        <span class="muted">Unzip without</span> <strong class="bright">running out of space.</strong>
+      </h1>
+
+      <div class="rows">
+        <div class="pill-row">
+          <span class="row-label">ZIP</span>
+          <span id="pick-zip-display" class="row-value placeholder">Choose a .zip archive...</span>
+          <button id="btn-choose-zip" class="btn-outline" type="button">Choose</button>
+        </div>
+
+        <div class="pill-row">
+          <span class="row-label">Save to</span>
+          <span id="pick-out-display" class="row-value placeholder">Choose an output folder...</span>
+          <button id="btn-choose-out" class="btn-outline" type="button">Change</button>
+        </div>
+      </div>
+
+      <div class="mode-grid" role="radiogroup" aria-label="Extraction mode">
+        <button id="mode-safe" class="mode-card selected" type="button" role="radio" aria-checked="true">
+          <div class="mode-top">
+            <span class="mode-tag">Safe</span>
+            <span class="mode-dot" aria-hidden="true"></span>
+          </div>
+          <div class="mode-title">Keep ZIP</div>
+          <div class="mode-desc">Your ZIP stays as it is.</div>
+        </button>
+
+        <button id="mode-shrink" class="mode-card" type="button" role="radio" aria-checked="false">
+          <div class="mode-top">
+            <span class="mode-tag">Experimental</span>
+            <span class="mode-dot" aria-hidden="true"></span>
+          </div>
+          <div class="mode-title">Shrink ZIP</div>
+          <div class="mode-desc">Saves space. Destroys the ZIP.</div>
+        </button>
+      </div>
+
+      <p id="pick-inline-error" class="inline-note error hidden"></p>
+
+      <div class="actions">
+        <button id="btn-extract" class="btn-primary" type="button" disabled>Extract</button>
+      </div>
+    </section>
+
+    <!-- Screen 2: Shrink warning -->
+    <section id="screen-warning" class="screen" aria-label="Shrink warning">
+      <h1 class="headline">
+        <span class="muted">This destroys</span> <strong id="warn-zip-name" class="bright">archive.zip</strong>
+      </h1>
+      <p class="subtitle">The ZIP is deleted piece by piece as files come out. You can't get it back.</p>
+
+      <div class="callout-amber">
+        Ctrl+C recovery is tested. A real power cut is not. If you can't download this file again, keep a backup.
+      </div>
+
+      <div id="warn-auto-huge" class="callout-mint hidden"></div>
+
+      <label class="confirm-row">
+        <input id="chk-backup" type="checkbox" />
+        <span class="checkbox-box" aria-hidden="true"></span>
+        <span>I can download this again, or I have a backup</span>
+      </label>
+
+      <div class="actions">
+        <button id="btn-warn-back" class="btn-outline" type="button">Go back</button>
+        <button id="btn-warn-start" class="btn-primary" type="button" disabled>Shrink and extract</button>
+      </div>
+    </section>
+
+    <!-- Screen 3: Resume prompt -->
+    <section id="screen-resume" class="screen" aria-label="Resume interrupted run">
+      <h1 class="headline">
+        <span class="muted">Pick up where</span> <strong class="bright">you left off?</strong>
+      </h1>
+      <p id="resume-subtitle" class="subtitle"></p>
+
+      <div class="rows">
+        <div class="pill-row">
+          <span class="row-label">Save to</span>
+          <span id="resume-out-display" class="row-value"></span>
+          <button id="btn-resume-open" class="btn-outline" type="button">Open</button>
+        </div>
+      </div>
+
+      <p class="amber-note">Don't delete the ZIP, the journal file, or any .tmp file in that folder.</p>
+
+      <div class="actions">
+        <button id="btn-resume-later" class="btn-outline" type="button">Not now</button>
+        <button id="btn-resume-start" class="btn-primary" type="button">Resume</button>
+      </div>
+    </section>
+
+    <!-- Screen 4: Progress -->
+    <section id="screen-progress" class="screen" aria-label="Extracting progress">
+      <h1 class="headline">
+        <span id="prog-verb" class="muted">Extracting</span> <strong id="prog-zip-name" class="bright">archive.zip</strong>
+      </h1>
+
+      <div id="prog-percent" class="big-percent">0%</div>
+
+      <div id="prog-segments" class="segments" aria-hidden="true"></div>
+
+      <div id="prog-detail" class="progress-detail">Preparing...</div>
+      <p id="prog-helper" class="helper-text">Stopping is safe and you can resume later. Don't delete any files ZipEater made.</p>
+
+      <div class="actions">
+        <button id="btn-stop" class="btn-outline" type="button">Stop safely</button>
+      </div>
+    </section>
+
+    <!-- Screen 5: Done / Stopped / Plain-English Error -->
+    <section id="screen-result" class="screen" aria-label="Result">
+      <h1 id="result-title" class="headline"></h1>
+      <p id="result-body" class="subtitle"></p>
+      <div id="result-callout" class="callout-amber hidden"></div>
+
+      <div class="actions">
+        <button id="btn-result-secondary" class="btn-outline hidden" type="button"></button>
+        <button id="btn-result-primary" class="btn-primary" type="button"></button>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
