@@ -559,6 +559,20 @@ fn open_folder(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| format!("Could not open folder: {e}"))
 }
 
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let allowed = [
+        "https://github.com/NvxStrikes/ZipEater",
+        "https://novastrikes.gumroad.com/coffee",
+    ];
+    if !allowed.contains(&url.as_str()) {
+        return Err("Refused to open an unrecognized link.".to_string());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("Could not open link: {e}"))
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -587,6 +601,7 @@ fn main() {
             start_resume,
             request_stop,
             open_folder,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ZipEater GUI");

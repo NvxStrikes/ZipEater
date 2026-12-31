@@ -64,9 +64,46 @@ body {
   border-radius: 999px;
   background: rgba(15, 22, 34, 0.72);
   border: 1px solid rgba(130, 155, 190, 0.28);
+  color: var(--text);
+  font-family: inherit;
   font-weight: 700;
   font-size: 16px;
   letter-spacing: -0.01em;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.brand-pill:hover {
+  border-color: rgba(60, 230, 167, 0.45);
+  background: rgba(20, 30, 44, 0.85);
+}
+
+.about-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 15px;
+  color: var(--text-soft);
+  margin-top: 4px;
+}
+
+.link-about {
+  margin-right: auto;
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 6px 4px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  transition: color 0.14s ease;
+}
+
+.link-about:hover {
+  color: var(--text);
 }
 
 .brand-mark {

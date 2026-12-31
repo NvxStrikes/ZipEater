@@ -15,11 +15,16 @@ const state = {
   autoHugeReason: "",
   resumeInfo: null,
   running: false,
+  previousScreen: "screen-pick",
 };
 
 const $ = (id) => document.getElementById(id);
 
 function showScreen(id) {
+  const current = document.querySelector(".screen.active");
+  if (current && current.id !== "screen-about" && id === "screen-about") {
+    state.previousScreen = current.id;
+  }
   document.querySelectorAll(".screen").forEach((s) => s.classList.remove("active"));
   $(id).classList.add("active");
 }
@@ -296,6 +301,27 @@ async function startResumeRun() {
 
 async function bindEvents() {
   buildSegments();
+
+  $("btn-about").addEventListener("click", () => {
+    const active = document.querySelector(".screen.active");
+    if (active && active.id === "screen-about") {
+      showScreen(state.previousScreen || "screen-pick");
+    } else if (!state.running) {
+      showScreen("screen-about");
+    }
+  });
+  $("btn-pick-about").addEventListener("click", () => {
+    if (!state.running) showScreen("screen-about");
+  });
+  $("btn-about-back").addEventListener("click", () => {
+    showScreen(state.previousScreen || "screen-pick");
+  });
+  $("btn-about-github").addEventListener("click", async () => {
+    await invoke("open_external_url", { url: "https://github.com/NvxStrikes/ZipEater" }).catch(() => {});
+  });
+  $("btn-about-coffee").addEventListener("click", async () => {
+    await invoke("open_external_url", { url: "https://novastrikes.gumroad.com/coffee" }).catch(() => {});
+  });
 
   $("btn-choose-zip").addEventListener("click", pickZipFile);
   $("btn-choose-out").addEventListener("click", pickOutputFolder);

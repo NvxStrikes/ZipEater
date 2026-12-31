@@ -8,16 +8,16 @@
 </head>
 <body>
   <main class="shell">
-    <!-- Top centered brand pill (shared across all screens) -->
+    <!-- Top centered brand pill (shared across all screens; click to open About) -->
     <header class="brand-wrap">
-      <div class="brand-pill" aria-label="ZipEater">
+      <button id="btn-about" class="brand-pill" type="button" aria-label="About ZipEater" title="About ZipEater">
         <svg class="brand-mark" viewBox="0 0 24 20" width="20" height="16" aria-hidden="true">
           <rect x="0" y="1" width="22" height="4" rx="2" fill="#5CECB5" />
           <rect x="0" y="8" width="15" height="4" rx="2" fill="#3CE6A7" />
           <rect x="0" y="15" width="9" height="4" rx="2" fill="#2DD4BF" />
         </svg>
         <span class="brand-name">ZipEater</span>
-      </div>
+      </button>
     </header>
 
     <!-- Screen 1: Pick files -->
@@ -63,6 +63,7 @@
       <p id="pick-inline-error" class="inline-note error hidden"></p>
 
       <div class="actions">
+        <button id="btn-pick-about" class="link-about" type="button">About</button>
         <button id="btn-extract" class="btn-primary" type="button" disabled>Extract</button>
       </div>
     </section>
@@ -142,6 +143,33 @@
       <div class="actions">
         <button id="btn-result-secondary" class="btn-outline hidden" type="button"></button>
         <button id="btn-result-primary" class="btn-primary" type="button"></button>
+      </div>
+    </section>
+
+    <!-- Screen 6: About -->
+    <section id="screen-about" class="screen" aria-label="About ZipEater">
+      <h1 class="headline">
+        <span class="muted">About</span> <strong class="bright">ZipEater</strong>
+      </h1>
+      <p class="subtitle">Version 0.5.0 · by NvxStrikes (NovaStrikes)</p>
+
+      <div class="rows">
+        <div class="pill-row">
+          <span class="row-label">GitHub</span>
+          <span class="row-value">github.com/NvxStrikes/ZipEater</span>
+          <button id="btn-about-github" class="btn-outline" type="button">Open</button>
+        </div>
+      </div>
+
+      <div class="about-notes">
+        <p>Works offline, collects nothing.</p>
+        <p>Free and open source under the MIT License.</p>
+        <p class="amber-note">Use at your own risk. Keep a backup of important archives.</p>
+      </div>
+
+      <div class="actions">
+        <button id="btn-about-coffee" class="btn-outline" type="button">Buy me a coffee</button>
+        <button id="btn-about-back" class="btn-primary" type="button">Back</button>
       </div>
     </section>
   </main>

@@ -74,6 +74,19 @@ During extraction, ZipEater also:
 - Verifies CRC32 checksum before committing
 - Automatically deletes leftover `.tmp` files if regular extraction fails (in `--huge` mode, partial files are preserved for `--resume`)
 
+## Desktop app (Windows GUI)
+
+ZipEater **v0.5.0** includes a lightweight offline Tauri v2 desktop app (plain HTML/CSS/JS, calls the Rust library directly).
+
+1. **Download:** Grab `ZipEater_0.5.0_x64-setup.exe` (installer) from the [GitHub Releases](https://github.com/NvxStrikes/ZipEater/releases) page.
+2. **SmartScreen note:** Releases are not code-signed, so Windows may show *"Windows protected your PC"*. Only click **More info → Run anyway** if you downloaded the file directly from the official GitHub Releases page.
+3. **How to use:**
+   - **Keep ZIP** (default, Safe): extracts read-only without changing your ZIP.
+   - **Shrink ZIP** (Experimental): shows a warning screen and requires checking the backup confirmation box before starting. Automatically detects unfinished `.zipeater.journal` files and opens the **Resume** screen.
+   - **Stop safely:** pauses cleanly at the next safe checkpoint (never between finalizing a file and truncating the ZIP).
+   - **About:** click the `About` link on the main screen (or the top `ZipEater` pill) for version info, GitHub link, license, and optional tip link.
+4. **Honest note:** **Huge mode (`--shrink --huge`) has NOT been tested through the GUI yet** (only through the CLI and automated tests).
+
 ## Build and usage
 
 Requires Rust (`cargo` / `rustc`). No C compiler libraries are needed because `flate2` uses the pure-Rust `rust_backend`.
@@ -123,9 +136,12 @@ cargo run -- --resume path\to\archive.zip.zipeater.journal
 - **v0.1 (done)** — Safe read-only extraction for ZIP/ZIP64 (Stored & Deflate), full pre-extraction validation, CRC32 & size verification, no-overwrite commit, tests including corrupted/malicious archives.
 - **v0.2 (done, experimental)** — Opt-in `--shrink` mode with exclusive lock, full-run space simulation, `MOVEFILE_WRITE_THROUGH`, and append-only `serde_json` backup journal of the zip index.
 - **v0.3 (done, experimental)** — Crash recovery with `--resume <journal>`, gapless prefix validation, local header verification, leftover `.tmp` cleanup, and half-written journal truncation.
-- **v0.4 (current, experimental)** — Huge single-file mode (`--shrink --huge`) with NTFS sparse hole punching in 4 MiB chunks for Stored entries, CRC32 pre-verification, and resumable chunk checkpoints.
+- **v0.4 (done, experimental)** — Huge single-file mode (`--shrink --huge`) with NTFS sparse hole punching in 4 MiB chunks for Stored entries, CRC32 pre-verification, and resumable chunk checkpoints.
+- **v0.5 (current, experimental)** — Offline Tauri v2 Windows desktop GUI (plain HTML/CSS/JS), progress reporting, cooperative safe Stop, automatic resume detection, plain-English errors, and About screen. *(Huge mode is not yet tested through the GUI.)*
 
 ## License
 
 Free and open source under the [MIT License](LICENSE).  
 Copyright (c) 2026 **NvxStrikes (NovaStrikes)**.
+
+If ZipEater saved your disk space, you can [buy me a coffee](https://novastrikes.gumroad.com/coffee).
